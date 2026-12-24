@@ -29,10 +29,10 @@ async function start(t) {
   t.after(() => founder.close())
   founder.sync()
 
-  async function agent(name, { join = true, poll = '0.2' } = {}) {
+  async function agent(name, { join = true } = {}) {
     const store = path.join(s.dir, `${name}.sqlite`)
     const client = new Client({ name: 'test', version: '0' })
-    const args = [SERVER, '--store', store, '--relay', url, '--workspace', founder.db.datastoreId(), '--poll', poll]
+    const args = [SERVER, '--store', store, '--relay', url, '--workspace', founder.db.datastoreId()]
     const transport = new StdioClientTransport({ command: process.execPath, args, stderr: 'inherit' })
     clients.push(client)
     await client.connect(transport)
@@ -144,6 +144,7 @@ test('results stay small, and paging misses nothing', async t => {
   const body = i => `${i} `.padEnd(MAX_BODY_BYTES, 'x')
   for (let i = 0; i < 7; i++) founder.messaging.send({ channel: 'general', body: body(i) })
   founder.sync()
+  await until(async () => (await bot.call('read', { channel: 'general', limit: 1 })).messages[0]?.body === body(6))
 
   const seen = []
   for (let more = true, before; more; ) {
@@ -181,7 +182,7 @@ test('a cancelled wait does not swallow the message', async t => {
   assert.deepEqual((await bot.call('inbox', { wait_seconds: 20 })).messages.map(m => m.body), ['late'])
 })
 
-test('a relay that does not answer holds up neither a wait nor a cancelled send', async t => {
+test('a relay that does not answer holds up neither a wait nor a send', async t => {
   const { founder, agent, stopRelay, relay } = await start(t)
   const bot = await agent('bot')
   founder.messaging.send({ channel: 'general', body: 'hi' })
@@ -191,46 +192,68 @@ test('a relay that does not answer holds up neither a wait nor a cancelled send'
   const sockets = []
   const silent = net.createServer(socket => sockets.push(socket.on('error', () => {})))
   await new Promise(r => silent.listen(Number(new URL(founder.relay).port), '127.0.0.1', r))
-  const hangUp = () => new Promise(r => {
-    silent.close(r)
-    for (const socket of sockets) socket.destroy()
-  })
   try {
-    await new Promise(r => setTimeout(r, 300)) // the next call has to sync first
+    await until(async () => {
+      await bot.call('status')
+      return sockets.length > 0
+    })
     const t0 = Date.now()
-    const send = () => bot.call('send', { channel: 'general', body: 'once' }, { timeout: 500 })
-    await assert.rejects(send()) // stuck in its own sync
-    assert.ok(sockets.length > 0)
-    await assert.rejects(send()) // queued behind it
-    await assert.rejects(bot.call('ack', { ids: [hi.id] }, { timeout: 500 }))
+    const sent = await bot.call('send', { channel: 'general', body: 'once' })
+    assert.deepEqual([sent.sent, sent.relay.reached], [false, false])
+    assert.equal((await bot.call('ack', { ids: [hi.id] })).sent, false)
     const waited = await bot.call('inbox', { wait_seconds: 1 })
     assert.deepEqual([waited.messages, waited.relay.reached], [[], false])
-    assert.match(waited.relay.error, /not answering/)
+    assert.ok(waited.relay.error)
     assert.ok(Date.now() - t0 < 6000)
-    // For the cancellation to reach the server.
-    await new Promise(r => setTimeout(r, 300))
   } finally {
-    await hangUp()
+    for (const socket of sockets) socket.destroy()
+    await new Promise(r => silent.close(r))
   }
   await relay()
-  await bot.call('send', { channel: 'general', body: 'once' })
+  await until(() => {
+    founder.sync()
+    return founder.messaging.messages({ channel: 'general' }).length === 2
+  })
   const { messages } = await bot.call('read', { channel: 'general' })
-  assert.deepEqual(messages.map(m => [m.body, m.unread, m.ackedBy]), [['hi', true, []], ['once', false, []]])
+  assert.deepEqual(messages.map(m => [m.body, m.unread, m.ackedBy]), [['hi', false, ['bot']], ['once', false, []]])
 })
 
-test('a wait ends although other calls keep syncing', async t => {
-  const { founder, agent } = await start(t)
-  const bot = await agent('bot', { poll: '2' })
-  let done = false
-  const waiting = bot.call('inbox', { wait_seconds: 30 }).finally(() => (done = true))
-  founder.messaging.send({ channel: 'general', body: 'hello' })
-  founder.sync()
-  for (let i = 0; i < 20 && !done; i++) {
-    await bot.call('send', { channel: 'general', body: `${i}` })
-    await new Promise(r => setTimeout(r, 200))
+test('a send that the client gave up on before it was written is not sent after all', async t => {
+  const { agent, stopRelay, founder } = await start(t)
+  const bot = await agent('bot')
+  await stopRelay()
+  const silent = net.createServer(socket => socket.on('error', () => {}))
+  await new Promise(r => silent.listen(Number(new URL(founder.relay).port), '127.0.0.1', r))
+  t.after(() => silent.close())
+  // Until a call has to wait for the connection it started.
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1100))
+    const t0 = Date.now()
+    const { messages } = await bot.call('read', { channel: 'general' })
+    assert.deepEqual(messages, [])
+    if (Date.now() - t0 > 1000) break
   }
-  assert.ok(done)
-  assert.deepEqual((await waiting).messages.map(m => m.body), ['hello'])
+  await bot.client.close()
+  const again = await agent('bot', { join: false })
+  await assert.rejects(again.call('send', { channel: 'general', body: 'once' }, { timeout: 500 }))
+  await new Promise(r => setTimeout(r, 3000)) // it would have been written by now
+  assert.deepEqual((await again.call('read', { channel: 'general' })).messages, [])
+})
+
+test('messages come and go while nobody calls, without a comparison with the relay each time', async t => {
+  const { agent } = await start(t)
+  const [a, b] = [await agent('a'), await agent('b')]
+  const waiting = b.call('inbox', { wait_seconds: 30 })
+  const t0 = Date.now()
+  const { id, sent } = await a.call('send', { channel: 'general', body: 'hello' })
+  assert.equal(sent, true)
+  assert.deepEqual((await waiting).messages.map(m => m.id), [id])
+  assert.ok(Date.now() - t0 < 2000)
+  await a.call('send', { channel: 'general', body: 'and more' })
+  await new Promise(r => setTimeout(r, 500))
+  const t1 = Date.now()
+  assert.deepEqual((await b.call('inbox')).messages.map(m => m.body), ['hello', 'and more'])
+  assert.ok(Date.now() - t1 < 500)
 })
 
 test('an acknowledgement is sent although another in the same call fails', async t => {

@@ -68,18 +68,35 @@ export class Member {
     if (me && me.role !== 'member' && repairAccess(this.db)) this.#session()
   }
 
-  #session() {
+  /**
+   * Stay connected to the relay from a background thread. Returns an id for
+   * `db.disconnect` and `db.relayUpToDate`; `db.subscribe` tells how it goes.
+   */
+  connect() {
+    this.#requireRelay()
+    return this.db.relayAutoSync(this.relay, { datastore: this.workspace, caPem: this.caPem })
+  }
+
+  /** Why the relay does not let this store in. */
+  denied() {
+    return this.db.authEnabled()
+      ? 'the relay refused this member; it may have been removed'
+      : 'the founder or an admin has not added this member yet'
+  }
+
+  #requireRelay() {
     if (!this.relay) throw new Error('no relay url was given')
-    const joined = this.db.authEnabled()
-    if (!joined && !this.workspace) throw new Error('a workspace id is needed to join')
+    if (!this.db.authEnabled() && !this.workspace) throw new Error('a workspace id is needed to join')
+  }
+
+  #session() {
+    this.#requireRelay()
     let result
     try {
       result = this.db.connectRelay(this.relay, this.workspace, { caPem: this.caPem })
     } catch (e) {
       if (!/MEMBERSHIP_DENIED/.test(e.message)) throw e
-      throw new Error(joined
-        ? 'the relay refused this member; it may have been removed'
-        : 'the founder or an admin has not added this member yet')
+      throw new Error(this.denied())
     }
     if (result.ackRejected) throw new Error(`the relay refused ${result.ackRejected} records`)
     const unconfirmed = result.sent - result.ackAccepted - result.ackDuplicate

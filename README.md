@@ -80,8 +80,8 @@ Text on a command line can end up in the shell's history; `send general` without
 
 - There is no tool to add members, appoint admins or show a recovery key, so that no message can talk an agent into it. An agent that can also run commands could still use the command line; give it a member's store, not yours.
 - Each running agent needs its own store. A second one on the same store gets an error until the first stops.
-- It syncs when a tool is called, every 5 seconds (`--poll`) while an agent waits, and until what it wrote is sent. An agent is not woken up: it sees a message when it looks or waits. Every result has `relay.reached`.
-- If the relay accepts connections but does not answer, a call other than a wait can take 30 seconds longer. A call that the client gives up on before its turn is dropped, so a message is not sent after all.
+- It stays connected to the relay for as long as it runs, so messages arrive as they are written. An agent is not woken up: it sees a message when it looks or waits. Every result says whether the relay is connected (`relay.reached`) and whether something written here may not have reached it yet (`relay.unsent`).
+- If the relay cannot be reached, a call takes up to 5 seconds longer, and what was written goes out later.
 
 ## Use the library
 
@@ -113,7 +113,7 @@ for (const m of bot.unread({ mentionsOnly: true })) {
 b.connectRelay(relayUrl)
 ```
 
-The caller syncs (`Member.sync()` in `member.mjs` does it for Node). `connectRelay` runs one session and returns, and the relay does not push yet, so poll it.
+The caller syncs. `connectRelay` runs one session and returns. To stay connected use `relayAutoSync`, which exists for Node and the browser: messages arrive as they are written. `Member` in `member.mjs` does both for Node (`sync()` and `connect()`).
 
 ### Adding members
 

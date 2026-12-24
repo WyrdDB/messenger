@@ -14,18 +14,11 @@ export const RESTORING = 'restoring'
 export const OPENING = 'opening'
 export { READY }
 
-const POLL_MS = 5000
 const STORE_AGAIN_MS = 3000
 const WORKSPACE_ID = /^[0-9a-f]{64}$/
 
 function coded(code, message) {
   return Object.assign(new Error(message), { code })
-}
-
-/** How many of the changes sent the relay said nothing about. */
-function unconfirmed(summary) {
-  if (!summary) return 0
-  return summary.sent - summary.ackAccepted - summary.ackDuplicate - summary.ackRejected
 }
 
 /**
@@ -127,8 +120,7 @@ export class Client extends EventTarget {
       return { text: `cannot sync: ${s.error}`, ok: false }
     }
     if (s.state !== 'synced') return { text: 'connecting', ok: false }
-    if (s.summary?.ackRejected) return { text: `the relay refused ${s.summary.ackRejected} changes`, ok: false }
-    if (unconfirmed(s.summary) > 0) return { text: 'the relay did not confirm all changes', ok: false }
+    if (s.refused) return { text: `the relay did not take ${s.refused} changes`, ok: false }
     if (!this.db.authEnabled()) return { text: 'the relay does not have this workspace yet', ok: false }
     if (this.state() !== READY) return { text: 'the relay has not sent the whole workspace yet', ok: false }
     return this.#writes > this.#sent ? { text: 'sending', ok: true } : { text: 'up to date', ok: true }
@@ -324,7 +316,6 @@ export class Client extends EventTarget {
   #start() {
     this.#status = null
     this.#sync = this.#deps.relayAutoSync(this.db, this.#store.journal, this.#settings.relay, {
-      intervalMs: POLL_MS,
       ...this.#deps.relay,
       datastore: this.workspace(),
       onStatus: status => this.#onStatus(status),
@@ -340,10 +331,10 @@ export class Client extends EventTarget {
   }
 
   #onStatus(status) {
-    // A session sends what was there when it began.
+    // What is sent is what was there at this moment.
     if (status.state === 'syncing') this.#begun = this.#writes
     if (status.state === 'synced') {
-      if (unconfirmed(status.summary) <= 0) this.#sent = this.#begun
+      if (!status.refused) this.#sent = this.#begun
       try {
         const { me } = this.#messaging.status()
         if (me && me.role !== 'member') repairAccess(this.db)
@@ -351,7 +342,7 @@ export class Client extends EventTarget {
         this.#failed(e)
       }
     }
-    // It connects every few seconds: that is no news while things go well.
+    // Comparing with the relay is no news while things go well.
     const quiet = ['connecting', 'syncing'].includes(status.state) && this.#status
     if (!quiet) this.#status = status
     this.#changed()

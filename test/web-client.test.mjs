@@ -95,6 +95,20 @@ test('a joining page can go back, and join or found after all', async t => {
   await until(() => bob.state() === READY)
 })
 
+test('a page that joins before the workspace is on the relay hears of it without a comparison', async t => {
+  const s = setup(t)
+  const { url } = await s.relay()
+  const relay = { minRetryMs: 50, maxRetryMs: 100, debounceMs: 10, intervalMs: 0 }
+  const [ann, bob] = [await profile(t).open({ relay }), await profile(t).open({ relay })]
+  await ann.found({ name: 'ann', relay: 'ws://127.0.0.1:1' })
+  await bob.join({ workspace: ann.workspace(), relay: url })
+  await until(() => /does not have this workspace/.test(bob.syncStatus().text))
+  await ann.connect(url)
+  await until(() => bob.syncStatus().text === 'waiting to be added')
+  addMember(ann.db, bob.enrollmentCode(), { name: 'bob' })
+  await until(() => bob.state() === READY)
+})
+
 test('a recovery key replaces the founder; an admin page completes what two admins began', async t => {
   const s = setup(t)
   const { url } = await s.relay()
@@ -208,14 +222,14 @@ test('one sync at a time, and only what the relay confirmed is up to date', asyn
   assert.deepEqual([...running], ['ws://127.0.0.1:3'])
 
   client.messaging.send({ channel: 'general', body: 'hi' })
-  const session = summary => {
-    status({ state: 'syncing' })
-    status({ state: 'synced', summary: { sent: 2, ackAccepted: 0, ackDuplicate: 0, ackRejected: 0, ...summary } })
+  const session = (refused, ...states) => {
+    for (const state of states) status({ state, refused })
     return client.syncStatus()
   }
-  assert.deepEqual(session({ ackAccepted: 1 }), { text: 'the relay did not confirm all changes', ok: false })
-  assert.deepEqual(session({ ackAccepted: 1, ackRejected: 1 }), { text: 'the relay refused 1 changes', ok: false })
-  assert.deepEqual(session({ ackAccepted: 1, ackDuplicate: 1 }), { text: 'up to date', ok: true })
+  // Something arrived, before what was written here is sent.
+  assert.deepEqual(session(0, 'synced'), { text: 'sending', ok: true })
+  assert.deepEqual(session(1, 'syncing', 'synced'), { text: 'the relay did not take 1 changes', ok: false })
+  assert.deepEqual(session(0, 'syncing', 'synced'), { text: 'up to date', ok: true })
   await client.close()
   assert.equal(running.size, 0)
 })
