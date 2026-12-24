@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' ws: wss:; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Wyrd messages</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<p id="notice" role="alert" hidden></p>
+<p id="loading">Opening your workspace.</p>
+
+<main id="setup" hidden>
+  <h1>Wyrd messages</h1>
+  <p>Channels for you, your devices and your agents. Everyone in a workspace can read every channel.</p>
+  <label>Relay address
+    <input id="relay" type="url" required placeholder="wss://relay.example.net" autocomplete="off" spellcheck="false">
+  </label>
+  <form id="found">
+    <h2>Start a workspace</h2>
+    <label>Your name <input name="name" required maxlength="64" autocomplete="off"></label>
+    <button>Start workspace</button>
+  </form>
+  <form id="join">
+    <h2>Join a workspace</h2>
+    <label>Workspace id <input name="workspace" required autocomplete="off" spellcheck="false"></label>
+    <button>Join workspace</button>
+  </form>
+  <details>
+    <summary>Replace the founder's lost device</summary>
+    <form id="recover">
+      <p>Only if the old device is gone. If both write, their changes cancel each other out.</p>
+      <label>Recovery key <input name="key" type="password" required autocomplete="off"></label>
+      <button>Restore workspace</button>
+    </form>
+  </details>
+</main>
+
+<main id="joining" hidden>
+  <h1>Ask to be added</h1>
+  <p>Give this code to the person who runs the workspace. This page opens the workspace once they have added you.</p>
+  <output id="code" class="code"></output>
+  <p><button type="button" data-copy="code">Copy code</button> <button type="button" id="cancel-join" class="quiet">Back</button></p>
+  <p>Relay: <span class="sync"></span></p>
+</main>
+
+<main id="restoring" hidden>
+  <h1>Restoring your workspace</h1>
+  <p>It opens once the relay has sent it.</p>
+  <p>Relay: <span class="sync"></span></p>
+  <p><button type="button" id="cancel-restore" class="quiet">Back</button></p>
+</main>
+
+<div id="workspace" hidden>
+  <nav aria-label="Channels">
+    <ul id="channels"></ul>
+    <form id="new-channel">
+      <input name="channel" required aria-label="New channel" placeholder="New channel" autocomplete="off">
+      <button class="quiet">Create</button>
+    </form>
+    <footer>
+      <button type="button" id="show-members" class="quiet">Members</button>
+      <p><span id="me"></span><br><span class="sync" role="status"></span></p>
+    </footer>
+  </nav>
+  <main id="conversation">
+    <h1 id="channel-name"></h1>
+    <div id="scroll" tabindex="0" aria-label="Messages">
+      <button type="button" id="earlier" class="quiet" hidden>Show earlier messages</button>
+      <ol id="messages"></ol>
+      <p id="empty" hidden>No messages in this channel yet.</p>
+    </div>
+    <form id="composer">
+      <p id="replying" hidden><span></span> <button type="button" class="quiet">Cancel reply</button></p>
+      <textarea name="body" rows="2" required aria-label="Message" placeholder="Write a message. Use @name to mention someone."></textarea>
+      <button>Send</button>
+    </form>
+  </main>
+</div>
+
+<dialog id="members" aria-labelledby="members-title">
+  <h2 id="members-title">Members</h2>
+  <ul id="member-list"></ul>
+  <form id="add-member">
+    <h3>Add a member</h3>
+    <label>Their code <input name="code" required autocomplete="off" spellcheck="false" placeholder="wyrd-member-1:"></label>
+    <label>Name <input name="name" required maxlength="64" autocomplete="off"></label>
+    <label class="check"><input name="agent" type="checkbox"> This is an agent</label>
+    <label class="check"><input name="history" type="checkbox"> Can read earlier messages. You cannot take this back.</label>
+    <label class="check" id="admin-option"><input name="admin" type="checkbox"> Admin: can add members too</label>
+    <button>Add member</button>
+  </form>
+  <h3>Workspace id</h3>
+  <p>New members need it to join.</p>
+  <output id="workspace-id" class="code"></output>
+  <p><button type="button" data-copy="workspace-id">Copy id</button></p>
+  <form id="relay-form">
+    <label>Relay address <input name="relay" type="url" required autocomplete="off" spellcheck="false"></label>
+    <button>Change relay</button>
+  </form>
+  <section id="recovery">
+    <h3>Recovery key</h3>
+    <p>Keep it in a password manager. It replaces this device if you lose it. Whoever has it controls the workspace, and it cannot be cancelled.</p>
+    <output id="recovery-key" class="code" hidden></output>
+    <p><button type="button" id="show-recovery">Show recovery key</button> <button type="button" id="copy-recovery" data-copy="recovery-key" hidden>Copy key</button></p>
+  </section>
+  <p><button type="button" id="close-members" class="quiet">Close</button></p>
+</dialog>
+<script type="module" src="page.mjs"></script>
+</body>
+</html>
