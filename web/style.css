@@ -75,6 +75,10 @@ nav footer { margin-top: 0.75rem; font-size: 0.9rem; color: var(--soft); overflo
 .sync.bad { color: var(--bad); }
 dialog { width: min(36rem, 100vw - 2rem); max-height: 90dvh; color: inherit; background: var(--ground); border: 1px solid var(--line); border-radius: 6px; }
 #member-list { padding: 0; list-style: none; }
+#member-list li > span { flex: 1; min-width: 8rem; overflow-wrap: anywhere; }
+#denied { margin: 0; padding: 0.5rem 1rem; color: var(--bad); }
+#late ul { padding: 0; list-style: none; }
+#late .body { white-space: pre-wrap; overflow-wrap: anywhere; }
 #member-list li { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; justify-content: space-between; padding: 0.3rem 0; border-bottom: 1px solid var(--line); }
 
 @media (max-width: 40rem) {

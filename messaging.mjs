@@ -15,6 +15,7 @@
 //   chan  { name }
 //   msg   { channel, body, replyTo? }
 //   ack   { msg }
+//   gone  { principal, had, more? }
 //
 // Trust: records come from `authoredNodes`, which returns what the creator
 // signed. The sender of a message is its signer, looked up in the member
@@ -25,6 +26,11 @@
 // Keys: a member added without history gets a new group key that everyone
 // else gets too, and never an older one. A member added with history gets all
 // of them. So what a store can open is decided by the keys it was given.
+//
+// Removal: a removed member's store may write until it hears of it, and state
+// any time it likes, and nothing in the store tells such a record from an
+// older one. So whoever removes a member signs a list of the records they had
+// from them (`gone`). Whatever else that member signed is late, on every store.
 
 export const RECORD_LABEL = 'Record'
 export const MAX_BODY_BYTES = 8192
@@ -32,6 +38,7 @@ const MAX_ENVELOPE_BYTES = 65536
 // Any member can create channels, and `dir` must stay under the limit above.
 const MAX_DIRECTORY_CHANNELS = 200
 const MEMBERS_PER_RECORD = 100
+const IDS_PER_RECORD = 1800
 
 const LWW_TEXT = { crdt: 0, type: 4, nullable: true, encrypted: true }
 export const SCHEMA = JSON.stringify({
@@ -50,11 +57,14 @@ export const NOT_JOINED = 'not-joined'
 export const NOT_A_WORKSPACE = 'not-a-workspace'
 /** The founder has not added this store, or that has not synced yet. */
 export const AWAITING_MEMBERSHIP = 'awaiting-membership'
+/** This store was a member and has heard that it was removed. */
+export const REMOVED = 'removed'
 
 export const KINDS = ['human', 'agent']
 
 const NAME = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/
 const HEX64 = /^[0-9a-f]{64}$/
+const HEX32 = /^[0-9a-f]{32}$/
 const MENTION = /(?:^|[^a-z0-9._@-])@([a-z0-9][a-z0-9._-]*)/g
 const CODE_PREFIX = 'wyrd-member-1'
 const RECOVERY_PREFIX = 'wyrd-recovery-1'
@@ -146,7 +156,7 @@ function adminIndex(db) {
   if (me !== index.founder && !index.admins.has(me)) {
     throw coded('NOT_ADMIN', 'only the founder and admins can do this')
   }
-  if (!index.members.has(me)) throw coded('NOT_READY', 'create the workspace, or sync it, first')
+  if (!index.members.has(me) || index.members.get(me).removed) throw coded('NOT_READY', 'create the workspace, or sync it, first')
   return index
 }
 
@@ -189,8 +199,9 @@ export function addMember(db, code, { name, kind, history = false, admin = false
   const member = { ...parseMember({ name, kind }), ...parseEnrollmentCode(code), history }
   const { principal } = member
   if (!canReceive(db, member)) throw coded('INVALID_CODE', 'the two halves of this enrollment code do not belong together')
+  if (index.removed.has(principal)) throw coded('WAS_REMOVED', 'this store was removed from the workspace; join with a new one')
   if (index.members.has(principal)) throw coded('MEMBER_EXISTS', 'this store is already a member')
-  if ([...index.members.values()].some(m => m.name === member.name || m.given === member.name)) {
+  if (active(index).some(m => m.name === member.name || m.given === member.name)) {
     throw coded('NAME_TAKEN', `there is already a member named ${member.name}`)
   }
   const keys = db.groupKeys()
@@ -207,8 +218,8 @@ export function addMember(db, code, { name, kind, history = false, admin = false
   if (!lasting) db.grant(principal)
   // This settles who is added and how, before they get any key or right.
   writeRecord(db, { t: 'dir', members: [entry(member)], channels: [] })
-  shareHistory(db, members)
-  if (!history) db.rotateGroupKey(readers(db, members).map(recipient))
+  shareHistory(db, members.filter(m => !m.removed))
+  if (!history) db.rotateGroupKey(readers(db, members.filter(m => !m.removed)).map(recipient))
   writeDirectory(db, members, index)
   if (admin) db.grant(principal, { scopes: ['admin'] })
   return { name: member.name, kind: member.kind, principal, role: admin ? 'admin' : 'member' }
@@ -223,7 +234,7 @@ export function setAdmin(db, name, admin) {
   if (typeof admin !== 'boolean') throw coded('INVALID_OPTION', 'admin must be true or false')
   const index = adminIndex(db)
   const wanted = parseName(name, 'INVALID_NAME', 'a member name')
-  const member = [...index.members.values()].find(m => m.name === wanted)
+  const member = active(index).find(m => m.name === wanted)
   if (!member) throw coded('UNKNOWN_MEMBER', `there is no member named ${wanted}`)
   if (member.principal === index.founder) throw coded('IS_FOUNDER', 'the founder always is an admin')
   if (admin === index.admins.has(member.principal)) return
@@ -231,43 +242,167 @@ export function setAdmin(db, name, admin) {
     db.grant(member.principal, { scopes: ['admin'] })
     return
   }
-  // The member lists this admin signed stop counting, so sign it again first.
-  writeDirectory(db, [...index.members.values()], index)
+  signAgain(db, index, member.principal)
   for (const g of db.grants()) {
     if (g.subject === member.principal && g.scopes.includes('admin') && !g.revoked) db.revoke(g.id)
   }
 }
 
 /**
- * Founder and admins: finish an interrupted `addMember`, and what admins who
- * worked at the same time could not know of each other, so that every member
- * has the newest key and the whole member list. Run it after each sync on an
+ * Remove a member, given by name or principal id: the founder anyone else, an
+ * admin only those who never were an admin. Their store can neither read nor write
+ * from then on, but keeps what it has. It cannot be added again.
+ *
+ * What this store has from them stays. Anything else they signed is `late()`
+ * for everybody, so sync right before. The relay lets them in until it has
+ * this, so sync right after too. If it is interrupted, `repairAccess` finishes
+ * it, or nothing has happened yet and they still are a member.
+ *
+ * If a member lost their grants in another way than this, all they wrote is
+ * late. The founder can then call this too, to say that what is here counts.
+ */
+export function removeMember(db, who) {
+  const index = adminIndex(db)
+  const wanted = isHex64(who) ? who : parseName(who, 'INVALID_NAME', 'a member name')
+  // The founder can open every list. An admin may only be unable to.
+  const unlisted = m => db.principalId() === index.founder && !index.removed.get(m.principal)?.lists.length
+  const member = [...index.members.values()].find(m =>
+    (m.principal === wanted || m.name === wanted) && (!m.removed || unlisted(m)))
+  if (!member) throw coded('UNKNOWN_MEMBER', `there is no member ${wanted}`)
+  const { principal, name } = member
+  if (principal === index.founder) throw coded('IS_FOUNDER', 'the founder cannot be removed')
+  if (principal === db.principalId()) throw coded('IS_SELF', 'you cannot remove yourself')
+  if (index.everAdmin.has(principal)) {
+    requireFounder(db)
+    signAgain(db, index, principal)
+  }
+  // The last of these settles it. The rights and the key go in one step.
+  writeRemoval(db, principal, (index.held.get(principal) ?? []).map(r => shortId(r.id)))
+  revoke(db, index, principal)
+  writeDirectory(db, [...index.members.values()], index)
+  return { name, principal }
+}
+
+const active = index => [...index.members.values()].filter(m => !m.removed)
+
+const shortId = id => id.slice(0, 32)
+
+function revoke(db, index, principal) {
+  const rest = active(index).filter(m => m.principal !== principal)
+  db.removeMember(principal, readers(db, rest).map(recipient))
+}
+
+/** State which records of a removed member count. The one without `more` is the last. */
+function writeRemoval(db, principal, had) {
+  for (let at = 0; at === 0 || at < had.length; at += IDS_PER_RECORD) {
+    const more = at + IDS_PER_RECORD < had.length
+    writeRecord(db, { t: 'gone', principal, had: had.slice(at, at + IDS_PER_RECORD), ...(more && { more }) })
+  }
+}
+
+/** Before an admin's rights go: what they signed as one stops counting then, so sign it too. */
+function signAgain(db, index, admin) {
+  writeDirectory(db, [...index.members.values()], index)
+  for (const [principal, { lists }] of index.removed) {
+    const others = new Set(lists.filter(l => l.author !== admin).flatMap(l => l.e.had))
+    const all = [...new Set(lists.flatMap(l => l.e.had))]
+    if (lists.some(l => l.author === admin) && (!all.length || all.some(id => !others.has(id)))) {
+      writeRemoval(db, principal, all)
+    }
+  }
+}
+
+/**
+ * `[principal, had]` of the lists of removed members that have to be written
+ * again, as not everybody who needs them can open them: they went under a key
+ * that a member added at the same time does not have. The founder also signs
+ * again what an admin signed who was one no more when the founder heard of it.
+ * Without any list nothing is written: it may still be on its way, and what is
+ * here may be late.
+ */
+function removalsToRepair(db, index) {
+  const keys = new Map(db.groupKeys().map(k => [k.keyId, new Set(k.recipients)]))
+  const members = readers(db, active(index)).map(m => m.principal)
+  const canOpen = (principal, { keyId }) => keys.get(keyId)?.has(principal)
+  const found = []
+  const founder = db.principalId() === index.founder
+  for (const [principal, { lists, former }] of index.removed) {
+    if (!founder && index.everAdmin.has(principal)) continue // it would not count
+    const records = index.held.get(principal) ?? []
+    let had = [...new Set(lists.flatMap(l => l.e.had))]
+    if (!lists.length) {
+      if (!founder || former.every(l => l.e.more)) continue
+      had = [...new Set(former.flatMap(l => l.e.had))]
+    } else if (members.every(m => {
+      if (!records.some(r => canOpen(m, r))) return true
+      const known = lists.filter(l => canOpen(m, l))
+      return known.length && new Set(known.flatMap(l => l.e.had)).size === had.length
+    })) continue
+    found.push([principal, had])
+  }
+  return found
+}
+
+/**
+ * Founder and admins: finish an interrupted `addMember` or `removeMember`, and
+ * what admins who worked at the same time could not know of each other, so
+ * that every member has the newest key and the whole member list, and nobody
+ * who was removed has either. Run it after each sync on an
  * admin's store. Returns whether it wrote anything; mostly there is nothing
  * to do.
  */
 export function repairAccess(db) {
   const index = adminIndex(db)
+  const me = db.principalId()
   const members = [...index.members.values()]
-  const able = readers(db, members)
-  let changeKey = shareHistory(db, members)
+  // An admin who lost their other rights has to wait for the founder's repair.
+  if (!readers(db, members).some(m => m.principal === me)) return false
+  let wrote = false
+  for (const { principal, removed } of members) {
+    if (!removed || !index.removed.get(principal).live) continue
+    if (index.everAdmin.has(principal) && me !== index.founder) continue
+    revoke(db, index, principal)
+    wrote = true
+  }
+  if (me === index.founder) {
+    // An admin removed them while the founder made them one. The founder's word
+    // counts, but the rights they had as a member are gone.
+    const entitled = new Set(readers(db, members).map(m => m.principal))
+    for (const m of active(index)) {
+      if (!index.admins.has(m.principal) || entitled.has(m.principal) || !canReceive(db, m)) continue
+      db.grant(m.principal)
+      wrote = true
+    }
+  }
+  const able = readers(db, active(index))
+  let changeKey = shareHistory(db, active(index))
   const newest = db.groupKeys().filter(k => k.held).at(-1)
   if (!newest || !able.every(m => newest.recipients.includes(m.principal))) changeKey = true
+  // The store refuses to encrypt with a key that someone without rights has.
+  if (newest?.recipients.some(principal => index.removed.has(principal))) changeKey = true
   // A member may be unable to open older lists, so what is under the newest
   // key has to name everybody. For the founder, only what they signed: that
   // goes before anything else, so it settles the list for every member.
-  const me = db.principalId()
   const seen = mergeMembers(
     index.directories.filter(d => d.keyId === newest?.keyId && (me !== index.founder || d.author === me)),
     index.founder,
   )
   const text = m => m && JSON.stringify(entry(m))
   const listed = members.every(m => text(seen.get(m.principal)) === text(m))
-  if (!changeKey && listed) return false
+  const removals = removalsToRepair(db, index)
+  // A store encrypts with the key that came last, which not everybody may have.
+  // They all have the newest, so sharing it again gives nobody anything. A new
+  // key instead could go on for ever between two admins.
+  if (!changeKey && !newest.current) {
+    db.shareGroupKey(able.map(recipient), { keyId: newest.keyId })
+    wrote = true
+  }
+  if (!changeKey && listed && !removals.length) return wrote
   // A new key, not the newest: a member without history must not get a key
-  // that was in use before they were added. Also when this store writes under
-  // another key than the newest, as the list would then not count.
-  if (changeKey || !newest.current) db.rotateGroupKey(able.map(recipient))
-  writeDirectory(db, members, index)
+  // that was in use before they were added.
+  if (changeKey) db.rotateGroupKey(able.map(recipient))
+  if (changeKey || !listed) writeDirectory(db, members, index)
+  for (const [principal, had] of removals) writeRemoval(db, principal, had)
   return true
 }
 
@@ -387,27 +522,35 @@ function parseDirectory(e) {
  * For each member the newest entry the founder signed counts, or else the
  * newest an admin signed, so that an admin cannot change what the founder
  * said. Two admins can give one name to two members at the same time; both are
- * then shown with part of their id added, so nobody is taken for the other.
- * This depends on nothing but the entries, and so is the same on every store.
+ * then shown with part of their id added, so nobody is taken for the other. A
+ * removed member's name is free for another, and theirs is the one that changes.
+ * This depends on nothing but the entries and `removed`, and so is the same on
+ * every store.
  */
-function mergeMembers(directories, founder) {
+function mergeMembers(directories, founder, removed = new Map()) {
   const entries = new Map()
   const own = directories.filter(d => d.author === founder)
   for (const { e } of [...directories.filter(d => d.author !== founder), ...own]) {
     for (const m of e.members) entries.set(m.principal, m)
   }
   const sorted = [...entries.values()].sort((a, b) => (a.principal < b.principal ? -1 : 1))
-  const count = new Map()
-  for (const { name } of sorted) count.set(name, (count.get(name) ?? 0) + 1)
-  const taken = new Set(count.keys())
+  const staying = sorted.filter(m => !removed.has(m.principal))
+  const leaving = sorted.filter(m => removed.has(m.principal))
+  const taken = new Set(sorted.map(m => m.name))
   const members = new Map()
-  for (const { name: given, kind, principal, publicKey, history } of sorted) {
-    let name = given
-    for (let n = 4; count.get(given) > 1 && taken.has(name); n += 4) {
-      name = `${given.slice(0, 62 - n)}-${principal.slice(0, n)}`
+  for (const [group, rivals] of [[staying, staying], [leaving, sorted]]) {
+    const count = new Map()
+    for (const { name } of rivals) count.set(name, (count.get(name) ?? 0) + 1)
+    for (const { name: given, kind, principal, publicKey, history } of group) {
+      let name = given
+      for (let n = 4; count.get(given) > 1 && taken.has(name); n += 4) {
+        name = `${given.slice(0, 62 - n)}-${principal.slice(0, n)}`
+      }
+      taken.add(name)
+      members.set(principal, {
+        name, given, kind, principal, publicKey, history: history === true, removed: removed.has(principal),
+      })
     }
-    taken.add(name)
-    members.set(principal, { name, given, kind, principal, publicKey, history: history === true })
   }
   return members
 }
@@ -425,21 +568,29 @@ function mentionsIn(body, names) {
 /** Verified view of the store. A pure function of its ops. */
 function readIndex(db) {
   const founder = db.founderId()
-  const adminGrants = db.grants().filter(g => g.author === founder && g.scopes.includes('admin'))
+  const grants = db.grants()
+  const adminGrants = grants.filter(g => g.author === founder && g.scopes.includes('admin'))
   const { admins, until } = currentAdmins(adminGrants)
+  // Only the founder removes these, also later: a removal that an admin signed
+  // while they still were one must not begin to count when they no longer are.
+  const everAdmin = new Set(adminGrants.map(g => g.subject))
   const problems = []
   const records = []
+  const held = new Map() // what every author signed, opened or not
   let locked = 0
   for (const node of db.authoredNodes(RECORD_LABEL, { beforeGrant: true })) {
     const problem = reason => problems.push({ id: node.opId, author: node.author, reason })
     if (node.overwrittenBy.length) problem(`another member wrote to it (${node.overwrittenBy.join(', ')}); ignored`)
     const prop = node.props.envelope
     if (!prop) continue // not completely synced yet
+    const open = typeof prop.value === 'string'
+    if (!held.has(node.author)) held.set(node.author, [])
+    held.get(node.author).push({ id: prop.opId, keyId: prop.keyId, open })
     if (prop.writes !== 1) {
       problem('written more than once by its author')
       continue
     }
-    if (typeof prop.value !== 'string') {
+    if (!open) {
       locked += 1
       continue
     }
@@ -459,33 +610,58 @@ function readIndex(db) {
   // store.
   records.sort((a, b) => a.ts - b.ts || a.logical - b.logical)
   const directories = []
-  for (const r of records.filter(r => r.e.t === 'dir')) {
-    // An admin's record counts from their grant on, not what they wrote before.
-    const grant = admins.get(r.author)
-    if (r.author !== founder && !(grant && isAfter(r, grant))) {
-      // When an admin is removed, the founder signs the member list again.
-      const wasAdmin = adminGrants.some(g => g.subject === r.author && isAfter(r, g))
-      if (!wasAdmin) r.problem('member list not signed by the founder or an admin')
-    } else if (parseDirectory(r.e)) directories.push(r)
-    else r.problem('malformed member list')
+  // principal -> { lists, former: lists of former admins, live: whether they still have a grant }
+  const removed = new Map()
+  for (const { subject, revoked } of grants) {
+    if (subject === founder) continue
+    if (!removed.has(subject)) removed.set(subject, { lists: [], former: [], live: false })
+    if (!revoked) removed.get(subject).live = true
   }
-  const members = mergeMembers(directories, founder)
+  for (const r of records) {
+    const { e, author, problem } = r
+    if (e.t !== 'dir' && e.t !== 'gone') continue
+    // An admin's record counts from their grant on, not what they wrote before.
+    const grant = admins.get(author)
+    const counts = author === founder || (grant && isAfter(r, grant))
+    // When an admin loses that, the founder signs these again.
+    const wasAdmin = !counts && adminGrants.some(g => g.subject === author && isAfter(r, g))
+    if (!counts && !wasAdmin) {
+      problem('member list not signed by the founder or an admin')
+    } else if (e.t === 'dir') {
+      if (!parseDirectory(e)) problem('malformed member list')
+      else if (counts) directories.push(r)
+    } else if (!isHex64(e.principal) || !Array.isArray(e.had) || !e.had.every(id => typeof id === 'string' && HEX32.test(id))) {
+      problem('malformed removal')
+    } else if (e.principal === founder || (author !== founder && everAdmin.has(e.principal))) {
+      problem('removes someone whom its author may not remove')
+    } else {
+      removed.get(e.principal)?.[counts ? 'lists' : 'former'].push(r)
+    }
+  }
+  // A removal begins with the last list and is complete without any grant.
+  for (const [principal, { lists, live }] of removed) {
+    if (live && lists.every(l => l.e.more)) removed.delete(principal)
+  }
+  const members = mergeMembers(directories, founder, removed)
+  const kept = new Map([...removed].map(([principal, { lists }]) => [principal, new Set(lists.flatMap(l => l.e.had))]))
   const names = new Set([...members.values()].map(m => m.name))
   const channels = new Map(directories.flatMap(d => d.e.channels).map(name => [name, []]))
   const channel = name => channels.get(name) ?? channels.set(name, []).get(name)
 
   const messages = new Map()
+  const late = new Map()
   const acks = []
   for (const r of records) {
     const { e, author, problem } = r
-    if (e.t === 'dir') continue
+    if (e.t === 'dir' || e.t === 'gone') continue
+    const isLate = kept.has(author) && !kept.get(author).has(shortId(r.id))
     const sender = members.get(author)
     if (!sender) {
       problem('signed by someone who is not in the member list')
     } else if (e.t === 'chan' && isName(e.name)) {
-      channel(e.name)
+      if (!isLate) channel(e.name)
     } else if (e.t === 'ack' && typeof e.msg === 'string') {
-      acks.push(r)
+      if (!isLate) acks.push(r)
     } else if (
       e.t === 'msg' && isName(e.channel) && typeof e.body === 'string' && e.body &&
       byteLength(e.body) <= MAX_BODY_BYTES && (e.replyTo === undefined || isHex64(e.replyTo))
@@ -495,12 +671,16 @@ function readIndex(db) {
         node: r.node,
         author,
         channel: e.channel,
-        from: { name: sender.name, kind: sender.kind },
+        from: { name: sender.name, kind: sender.kind, ...(sender.removed && { removed: true }) },
         body: e.body,
         ts: r.ts,
         replyTo: e.replyTo ?? null,
         mentions: mentionsIn(e.body, names),
         ackedBy: new Set(),
+      }
+      if (isLate) {
+        late.set(r.id, message)
+        continue
       }
       messages.set(r.id, message)
       channel(e.channel).push(message)
@@ -512,10 +692,11 @@ function readIndex(db) {
     const message = messages.get(r.e.msg)
     // A message this store cannot open, or has not received yet, looks the
     // same as one that never existed.
+    if (!message && late.has(r.e.msg)) continue
     if (!message) r.problem('acknowledges a message this store does not have')
     else message.ackedBy.add(members.get(r.author).name)
   }
-  return { founder, admins, until, directories, members, channels, messages, problems, locked }
+  return { founder, admins, everAdmin, until, directories, removed, held, members, channels, messages, late, problems, locked }
 }
 
 // --- Messaging --------------------------------------------------------------
@@ -557,22 +738,25 @@ export class Messaging {
   }
 
   /**
-   * `{ state, me, locked, problems }`. `state` is `ready` when this store may
-   * read and write. `locked` counts records it holds but cannot open, such as
+   * `{ state, me, locked, late, problems }`. `state` is `ready` when this store
+   * may read and write. `late` is how many messages `late()` has. `locked` counts records it holds but cannot open, such as
    * those from before it was added without history. `problems` lists records left out or
    * tampered with, as `{ id, author, reason }`; one can go away once the rest
    * of a sync arrives.
    */
   status() {
-    if (!this.#db.authEnabled()) return { state: NOT_JOINED, me: null, locked: 0, problems: [] }
-    const { members, locked, problems } = this.#view()
+    if (!this.#db.authEnabled()) return { state: NOT_JOINED, me: null, locked: 0, late: 0, problems: [] }
+    const { members, removed, locked, late, problems } = this.#view()
     const self = members.get(this.#db.principalId())
     const state =
-      this.#db.schemaId() !== SCHEMA_ID ? NOT_A_WORKSPACE : self ? READY : AWAITING_MEMBERSHIP
+      this.#db.schemaId() !== SCHEMA_ID ? NOT_A_WORKSPACE
+        : removed.has(this.#db.principalId()) ? REMOVED
+          : self ? READY : AWAITING_MEMBERSHIP
     return {
       state,
       me: state === READY ? { name: self.name, kind: self.kind, role: this.#role(self) } : null,
       locked,
+      late: late.size,
       problems: problems.map(p => ({ ...p })),
     }
   }
@@ -593,9 +777,33 @@ export class Messaging {
 
   /** `[{ name, kind, principal, role }]` by name; `role` is `founder`, `admin` or `member`. */
   members() {
-    return [...this.#view().members.values()].map(m => ({
+    return active(this.#view()).map(m => ({
       name: m.name, kind: m.kind, principal: m.principal, role: this.#role(m),
-    })).sort((a, b) => (a.name < b.name ? -1 : 1))
+    })).sort(byName)
+  }
+
+  /** Whether this member may remove that one. Only the founder removes someone who ever was an admin. */
+  canRemove(principal) {
+    const { founder, admins, everAdmin, members, removed } = this.#view()
+    const me = this.#db.principalId()
+    const member = members.get(principal)
+    if (!member || member.removed || removed.has(me) || principal === founder || principal === me) return false
+    return me === founder || (admins.has(me) && !everAdmin.has(principal))
+  }
+
+  /** `[{ name, kind, principal }]` of those who were removed, by name. */
+  removedMembers() {
+    return [...this.#view().members.values()].filter(m => m.removed)
+      .map(({ name, kind, principal }) => ({ name, kind, principal })).sort(byName)
+  }
+
+  /**
+   * Messages of removed members that whoever removed them did not have, oldest
+   * first. They are in no channel. Most likely they were written after the
+   * removal, whatever `ts` says; one that was on its way then is here too.
+   */
+  late() {
+    return [...this.#view().late.values()].map(({ id, channel, from, body, ts }) => ({ id, channel, from: { ...from }, body, ts }))
   }
 
   /** Every channel by name, as `{ name, messages, unread, lastTs }`. */
@@ -607,7 +815,7 @@ export class Messaging {
         unread: messages.filter(m => this.#isUnread(m)).length,
         lastTs: messages.at(-1)?.ts ?? null,
       }))
-      .sort((a, b) => (a.name < b.name ? -1 : 1))
+      .sort(byName)
   }
 
   /** Create a channel if there is none by that name. Returns its name. */
@@ -715,6 +923,8 @@ export class Messaging {
     }
   }
 }
+
+const byName = (a, b) => (a.name < b.name ? -1 : 1)
 
 function checkLimit(limit) {
   if (!Number.isInteger(limit) || limit < 1) throw coded('INVALID_LIMIT', 'limit must be a positive integer')

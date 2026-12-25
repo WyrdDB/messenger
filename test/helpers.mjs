@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import * as wasm from 'wyrddb-wasm'
 import { connectRelay } from 'wyrddb-wasm/relay.mjs'
 
-import { Messaging, addMember, createWorkspace, enrollmentCode } from '../messaging.mjs'
+import { Messaging, addMember, createWorkspace, enrollmentCode, repairAccess } from '../messaging.mjs'
 import { relayBin } from './wyrd-checkout.mjs'
 
 const { Database } = createRequire(import.meta.url)('wyrddb')
@@ -107,3 +107,49 @@ export function workspace(s, members, options = {}) {
 
 export const bodies = list => list.map(m => m.body)
 export const reasons = db => new Messaging(db).status().problems.map(p => p.reason)
+
+/** Every store agrees on the members and can read what any of them writes now. */
+export function assertConverged(dbs, names) {
+  const say = dbs.map((db, i) => new Messaging(db).send({ channel: 'general', body: `now ${i}` }).id)
+  exchange(...dbs)
+  for (const db of dbs) {
+    const m = new Messaging(db)
+    assert.deepEqual(m.members().map(x => x.name).sort(), [...names].sort())
+    const got = new Set(m.messages({ channel: 'general', limit: 1000 }).map(x => x.id))
+    for (const id of say) assert.ok(got.has(id))
+    assert.deepEqual(m.status().problems, [])
+  }
+}
+
+/** Admins repair and everyone syncs until nobody writes; it must not go on. */
+export function settle(all, admins) {
+  for (let round = 0; ; round++) {
+    exchange(...all)
+    if (!admins.map(repairAccess).includes(true)) return
+    assert.ok(round < 3, 'admins keep repairing')
+  }
+}
+
+const WRITES = ['grant', 'revoke', 'shareGroupKey', 'rotateGroupKey', 'removeMember', 'createWith']
+/** `db`, whose write number `n` (from 0) throws instead, as if the app died there. */
+export const dying = (db, n) => new Proxy(db, {
+  get: (_, key) => typeof db[key] !== 'function' ? db[key] : (...args) => {
+    if (WRITES.includes(key) && n-- === 0) throw new Error('died')
+    return db[key](...args)
+  },
+})
+/** Run `f` on stores that die at write 0, 1, ... until it completes. */
+export function atEveryWrite(make, f, check) {
+  for (let n = 0; ; n++) {
+    const made = make()
+    let died = false
+    try {
+      f(dying(made.ann, n), made)
+    } catch (e) {
+      assert.equal(e.message, 'died')
+      died = true
+    }
+    check(made, n, died)
+    if (!died) return n
+  }
+}

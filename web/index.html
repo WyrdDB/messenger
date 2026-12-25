@@ -68,6 +68,7 @@
   </nav>
   <main id="conversation">
     <h1 id="channel-name"></h1>
+    <p id="denied" role="alert" hidden>The relay no longer lets this device in. It was probably removed from the workspace. You can still read what is here.</p>
     <div id="scroll" tabindex="0" aria-label="Messages">
       <button type="button" id="earlier" class="quiet" hidden>Show earlier messages</button>
       <ol id="messages"></ol>
@@ -84,6 +85,17 @@
 <dialog id="members" aria-labelledby="members-title">
   <h2 id="members-title">Members</h2>
   <ul id="member-list"></ul>
+  <form id="remove-member" hidden>
+    <h3></h3>
+    <p>Their device can no longer read or write here. It keeps the messages it has. You cannot undo this: to come back they join again as a new member.</p>
+    <button>Remove member</button> <button type="button" class="quiet">Keep</button>
+  </form>
+  <p id="removal" role="status"></p>
+  <details id="late" hidden>
+    <summary></summary>
+    <p>From removed members. The device that removed them did not have these yet, so they were most likely written afterwards. They are in no channel.</p>
+    <ul></ul>
+  </details>
   <form id="add-member">
     <h3>Add a member</h3>
     <label>Their code <input name="code" required autocomplete="off" spellcheck="false" placeholder="wyrd-member-1:"></label>

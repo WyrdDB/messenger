@@ -1,6 +1,12 @@
 // The messaging page (web/) as two people use it, each in a
 // browser context of their own, through a live wyrd-relay.
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
 import { test, expect } from './fixtures.mjs'
+import { Member } from '../member.mjs'
+import { removeMember } from '../messaging.mjs'
 import { serve } from '../web/serve.mjs'
 
 const top = locator => locator.evaluate(e => e.getBoundingClientRect().top)
@@ -178,6 +184,94 @@ test('messaging page: what arrives does not move the reader, and is not read uns
     await expect(general).toHaveText(/general\d+/)
     await bob.locator('#scroll').evaluate(e => (e.scrollTop = 0))
     await expect(general).toHaveText('general')
+  } finally {
+    for (const context of contexts) await context.close()
+    await site.close()
+  }
+})
+
+test('messaging page: remove a member', async ({ browser, relay }) => {
+  const site = await serve(0)
+  const contexts = [await browser.newContext(), await browser.newContext()]
+  try {
+    const errors = []
+    const [ann, bob] = await Promise.all(contexts.map(async context => {
+      const page = await context.newPage()
+      page.on('pageerror', e => errors.push(String(e)))
+      page.on('console', m => m.type() === 'error' && errors.push(m.text()))
+      await page.goto(site.url)
+      await page.getByLabel('Relay address').first().fill(relay.url)
+      return page
+    }))
+    await ann.getByLabel('Your name').fill('ann')
+    await ann.getByRole('button', { name: 'Start workspace' }).click()
+    await ann.getByRole('button', { name: 'Members' }).click()
+    await bob.getByLabel('Workspace id').fill(await ann.locator('#workspace-id').textContent())
+    await bob.getByRole('button', { name: 'Join workspace' }).click()
+    await expect(bob.locator('#code')).toHaveText(/^wyrd-member-1:/)
+    await ann.getByLabel('Their code').fill(await bob.locator('#code').textContent())
+    await ann.getByLabel('Name', { exact: true }).fill('bob')
+    await ann.getByRole('button', { name: 'Add member' }).click()
+    await bob.getByLabel('Message', { exact: true }).fill('from bob')
+    await bob.keyboard.press('Enter')
+    await expect(ann.getByText('from bob')).toBeAttached()
+    await bob.getByRole('button', { name: 'Members' }).click()
+    await expect(bob.getByRole('listitem').filter({ hasText: 'ann (human, founder)' })).toBeVisible()
+    await expect(bob.getByRole('button', { name: /^Remove/ })).toHaveCount(0)
+    await bob.getByRole('button', { name: 'Close' }).click()
+
+    // It asks first.
+    const remove = ann.getByRole('button', { name: 'Remove bob' })
+    await expect(ann.getByRole('button', { name: 'Remove ann' })).toHaveCount(0)
+    await remove.click()
+    await expect(ann.getByRole('heading', { name: 'Remove bob?' })).toBeVisible()
+    await ann.getByRole('button', { name: 'Keep' }).click()
+    await expect(ann.getByRole('heading', { name: 'Remove bob?' })).toBeHidden()
+    await expect(ann.getByText('bob (human)')).toBeVisible()
+    await remove.click()
+    await ann.getByRole('button', { name: 'Remove member' }).click()
+    await expect(ann.locator('#removal')).toHaveText('bob was removed.')
+    await expect(ann.getByText('bob (human)')).toHaveCount(0)
+    await expect(ann.locator('#late')).toBeHidden()
+
+    // Another admin removes someone without having their last message.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wyrd-messenger-late-'))
+    const workspace = await ann.locator('#workspace-id').textContent()
+    const [laptop, eve] = ['laptop', 'eve'].map(name =>
+      Member.open({ store: path.join(dir, name), relay: relay.url, workspace }))
+    try {
+      for (const [member, name] of [[laptop, 'laptop'], [eve, 'eve']]) {
+        await ann.getByLabel('Their code').fill(member.status().enrollmentCode)
+        await ann.getByLabel('Name', { exact: true }).fill(name)
+        await ann.getByLabel('Can read earlier messages').check()
+        if (name === 'laptop') await ann.getByLabel('Admin: can add').check()
+        await ann.getByRole('button', { name: 'Add member' }).click()
+        await expect(ann.getByText(`${name} (human`)).toBeVisible()
+      }
+      await expect(ann.locator('nav .sync')).toHaveText('up to date')
+      laptop.sync()
+      eve.sync()
+      eve.messaging.send({ channel: 'general', body: '<b>late</b>' })
+      eve.sync()
+      await expect(ann.getByText('<b>late</b>')).toBeAttached()
+      removeMember(laptop.db, 'eve')
+      laptop.sync()
+      await ann.getByText('Late messages (1)').click()
+      await expect(ann.locator('#late li')).toContainText('eve in general')
+      await expect(ann.locator('#late li')).toContainText('<b>late</b>')
+      await expect(ann.locator('#messages')).not.toContainText('late')
+    } finally {
+      for (const member of [laptop, eve]) member.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    await ann.getByRole('button', { name: 'Close' }).click()
+    await expect(ann.locator('#messages header')).toContainText('removed')
+
+    await expect(bob.getByText('no longer lets this device in')).toBeVisible()
+    await expect(bob.getByLabel('Message', { exact: true })).toBeHidden()
+    await expect(bob.getByText('from bob')).toBeVisible()
+    await expect(bob.getByRole('button', { name: 'Reply' })).toHaveCount(0)
+    expect(errors).toEqual([])
   } finally {
     for (const context of contexts) await context.close()
     await site.close()

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 
 import {
-  AWAITING_MEMBERSHIP, Messaging, NOT_JOINED, createWorkspace, enrollmentCode, parseRecoveryKey, repairAccess,
+  AWAITING_MEMBERSHIP, Messaging, NOT_JOINED, READY, createWorkspace, enrollmentCode, parseRecoveryKey, repairAccess,
 } from './messaging.mjs'
 import { fileReadState } from './read-state-file.mjs'
 
@@ -11,7 +11,16 @@ const { Database } = createRequire(import.meta.url)('wyrddb')
 
 const WORKSPACE_ID = /^[0-9a-f]{64}$/
 
+/**
+ * State of a member whom the relay does not let in any more. They were most
+ * likely removed: the relay does not pass that on to them.
+ */
+export const REFUSED = 'refused-by-relay'
+
 export class Member {
+  /** Whether the relay last refused this store. `sync` sets it; after `connect` the caller does. */
+  refused = false
+
   /** `relay` is a `ws://` or `wss://` url; `ca` is a PEM file to trust for it. */
   constructor(db, { store, relay, workspace, ca }) {
     this.db = db
@@ -96,16 +105,19 @@ export class Member {
       result = this.db.connectRelay(this.relay, this.workspace, { caPem: this.caPem })
     } catch (e) {
       if (!/MEMBERSHIP_DENIED/.test(e.message)) throw e
+      this.refused = true
       throw new Error(this.denied())
     }
+    this.refused = false
     if (result.ackRejected) throw new Error(`the relay refused ${result.ackRejected} records`)
     const unconfirmed = result.sent - result.ackAccepted - result.ackDuplicate
     if (unconfirmed > 0) throw new Error(`the relay did not confirm ${unconfirmed} records`)
   }
 
-  /** The library's `status()`, with the code to give the founder for as long as it is needed. */
+  /** The library's `status()`, also `REFUSED`, with the code to give the founder for as long as it is needed. */
   status() {
     const status = this.messaging.status()
+    if (this.refused && status.state === READY) status.state = REFUSED
     const code = [NOT_JOINED, AWAITING_MEMBERSHIP].includes(status.state) && enrollmentCode(this.db)
     return {
       ...status,

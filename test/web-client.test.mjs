@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 
 import { checkRelayUrl, relayAutoSync } from 'wyrddb-wasm/relay.mjs'
 import { openDurable } from 'wyrddb-wasm/storage.mjs'
-import { addMember, createWorkspace, enrollmentCode, recoveryKey, setAdmin } from '../messaging.mjs'
+import { addMember, createWorkspace, enrollmentCode, recoveryKey, removeMember, setAdmin } from '../messaging.mjs'
 import { Client, FRESH, JOINING, OPENING, READY, RESTORING } from '../web/client.mjs'
 import { WyrdDb, bodies, code, setup } from './helpers.mjs'
 import { fakeIndexedDB, fakeLocks } from './wyrd-checkout.mjs'
@@ -335,4 +335,150 @@ test('a workspace that was in use is not taken for one still being joined', asyn
   const before = client.db.opCount()
   await client.cancelJoin()
   assert.equal(client.db.opCount(), before)
+})
+
+test('a member is removed, and their page hears it from the relay', async t => {
+  const s = setup(t)
+  const { url } = await s.relay()
+  const [pa, pb] = [profile(t), profile(t)]
+  let ann = await pa.open()
+  const bob = await pb.open()
+  await ann.found({ name: 'ann', relay: url })
+  await until(() => ann.syncStatus().text === 'up to date')
+  await bob.join({ workspace: ann.workspace(), relay: url })
+  addMember(ann.db, bob.enrollmentCode(), { name: 'bob' })
+  await until(() => bob.state() === READY)
+  bob.messaging.send({ channel: 'general', body: 'before' })
+  await until(() => bodies(ann.messaging.messages({ channel: 'general' })).length === 1)
+  assert.equal(bob.denied, false)
+  const { principal } = ann.messaging.members().find(m => m.name === 'bob')
+
+  await ann.connect('ws://127.0.0.1:1')
+  await assert.rejects(ann.remove(principal), code('NOT_SYNCED'))
+  assert.deepEqual([ann.messaging.members().length, ann.removing], [2, []])
+  await ann.connect(url)
+  assert.equal(await ann.remove(principal), 'bob')
+  await until(() => !ann.removing.length)
+  await until(() => bob.denied)
+  assert.match(bob.syncStatus().text, /may have been removed/)
+  assert.deepEqual(bodies(bob.messaging.messages({ channel: 'general' })), ['before'])
+  assert.deepEqual(ann.messaging.members().map(m => m.name), ['ann'])
+  await assert.rejects(ann.remove(principal), code('UNKNOWN_MEMBER'))
+})
+
+test('that the relay does not know of a removal yet is known after a reload', async t => {
+  const p = profile(t)
+  let status
+  const relayAutoSync = (db, journal, url, { onStatus }) => {
+    status = onStatus
+    return { syncNow: async () => {}, stop: async () => {} }
+  }
+  const session = refused => ['syncing', 'synced'].forEach(state => status({ state, refused }))
+  let client = await p.open({ relayAutoSync })
+  await client.found({ name: 'ann', relay: 'ws://127.0.0.1:1' })
+  addMember(client.db, enrollmentCode(new WyrdDb()), { name: 'bob' })
+  session(0)
+  const { principal } = client.messaging.members().find(m => m.name === 'bob')
+  status({ state: 'syncing' })
+  status({ state: 'synced', refused: 0 })
+  const removing = client.remove(principal)
+  status({ state: 'syncing' }) // began before it
+  await removing
+  status({ state: 'synced', refused: 0 })
+  assert.deepEqual(client.removing, ['bob'])
+  await client.saved()
+  await client.close()
+  client = await p.open({ relayAutoSync })
+  assert.deepEqual(client.removing, ['bob'])
+  session(1)
+  assert.deepEqual(client.removing, ['bob'])
+  session(0)
+  assert.deepEqual(client.removing, [])
+})
+
+test('nobody is removed while the relay does not answer, and a removal that fails half way is known', async t => {
+  const p = profile(t)
+  let status
+  let hang = false
+  const client = await p.open({
+    syncFirstMs: 20,
+    relayAutoSync: (db, journal, url, { onStatus }) => {
+      status = onStatus
+      return { syncNow: () => (hang ? new Promise(() => {}) : Promise.resolve()), stop: async () => {} }
+    },
+  })
+  await client.found({ name: 'ann', relay: 'ws://127.0.0.1:1' })
+  addMember(client.db, enrollmentCode(new WyrdDb()), { name: 'bob' })
+  const { principal } = client.messaging.members().find(m => m.name === 'bob')
+  for (const state of ['syncing', 'synced']) status({ state, refused: 0 })
+  hang = true
+  status({ state: 'syncing' })
+  assert.equal(client.syncStatus().text, 'up to date')
+  await assert.rejects(client.remove(principal), code('NOT_SYNCED'))
+  assert.equal(client.messaging.members().length, 2)
+
+  hang = false
+  client.db.removeMember = () => { throw new Error('died') }
+  await assert.rejects(client.remove(principal), /died/)
+  assert.deepEqual(client.removing, ['bob'])
+  const session = () => ['syncing', 'synced'].forEach(state => status({ state, refused: 0 }))
+  session()
+  assert.deepEqual(client.removing, ['bob'], 'the repair failed as well')
+  delete client.db.removeMember
+  session()
+  assert.ok(client.db.grants().every(g => g.revoked))
+  assert.deepEqual(client.removing, ['bob'], 'the relay does not have the repair yet')
+  session()
+  assert.deepEqual(client.removing, [])
+
+  // Being offline afterwards does not make a refused device a member again.
+  status({ state: 'error', code: 'MEMBERSHIP_DENIED' })
+  status({ state: 'error', code: 'X', error: 'no connection' })
+  assert.equal(client.denied, true)
+  await client.connect('ws://127.0.0.1:2')
+  assert.equal(client.denied, true)
+  status({ state: 'synced', refused: 0 })
+  assert.equal(client.denied, false)
+})
+
+test('who is an admin no more is still told that their removal was not finished', async t => {
+  let status
+  const client = await profile(t).open({
+    relayAutoSync: (db, journal, url, { onStatus }) => {
+      status = onStatus
+      return { syncNow: async () => {}, stop: async () => {} }
+    },
+  })
+  const session = () => ['syncing', 'synced'].forEach(state => status({ state, refused: 0 }))
+  const founder = WyrdDb.initAuth()
+  createWorkspace(founder, { name: 'ann' })
+  await client.join({ workspace: founder.datastoreId(), relay: 'ws://127.0.0.1:1' })
+  addMember(founder, client.enrollmentCode(), { name: 'laptop', admin: true })
+  const phone = WyrdDb.fromSeed(new WyrdDb().seedHex(), founder.datastoreId())
+  addMember(founder, enrollmentCode(phone), { name: 'phone', admin: true })
+  phone.importJson(founder.exportJson())
+  addMember(founder, enrollmentCode(new WyrdDb()), { name: 'bob' })
+  client.db.importJson(founder.exportJson())
+  session()
+  const { principal } = client.messaging.members().find(m => m.name === 'bob')
+  client.db.removeMember = () => { throw new Error('died') }
+  await assert.rejects(client.remove(principal), /died/)
+  delete client.db.removeMember
+
+  // Another admin has added another bob, so both get a longer name.
+  addMember(phone, enrollmentCode(new WyrdDb()), { name: 'bob' })
+  founder.importJson(phone.exportJson())
+  setAdmin(founder, 'laptop', false)
+  client.db.importJson(founder.exportJson())
+  session()
+  session()
+  assert.deepEqual(client.removing, ['bob'])
+  const bobs = client.messaging.members().filter(m => m.name.startsWith('bob'))
+  assert.ok(bobs.length === 2 && bobs.every(m => m.name !== 'bob'), 'shown under other names by now')
+
+  founder.importJson(client.db.exportJson())
+  removeMember(founder, principal)
+  client.db.importJson(founder.exportJson())
+  session()
+  assert.deepEqual(client.removing, [])
 })

@@ -1,6 +1,6 @@
 // A member's store in the browser, synced with a relay. No DOM.
 import {
-  Messaging, READY, createWorkspace, enrollmentCode, parseRecoveryKey, repairAccess,
+  Messaging, READY, createWorkspace, enrollmentCode, parseRecoveryKey, removeMember, repairAccess,
 } from '../messaging.mjs'
 
 export const STORE_NAME = 'wyrd-messaging'
@@ -15,6 +15,7 @@ export const OPENING = 'opening'
 export { READY }
 
 const STORE_AGAIN_MS = 3000
+const SYNC_FIRST_MS = 10_000
 const WORKSPACE_ID = /^[0-9a-f]{64}$/
 
 function coded(code, message) {
@@ -26,7 +27,8 @@ function coded(code, message) {
  *
  * `deps`: `WyrdDb`; `openDurable`, `relayAutoSync` and `checkRelayUrl` of wyrddb-wasm/js;
  * `storage`, a `localStorage`; and optionally `durable` and `relay`, more
- * options for those two, and `storeAgainMs`, when to retry a failed write.
+ * options for those two, `storeAgainMs`, when to retry a failed write, and
+ * `syncFirstMs`, how long `remove` waits for the relay.
  */
 export class Client extends EventTarget {
   #deps
@@ -39,6 +41,8 @@ export class Client extends EventTarget {
   #writes = 0
   #begun = 0
   #sent = 0
+  #denied = false
+  #removal = 0 // the write that completed the last removal
   #saving = Promise.resolve()
   #changes = 0
   #stored = 0 // of those changes
@@ -104,6 +108,45 @@ export class Client extends EventTarget {
 
   enrollmentCode() {
     return enrollmentCode(this.db)
+  }
+
+  /** Whether the relay does not let this member in any more: it was most likely removed. */
+  get denied() {
+    return this.#denied
+  }
+
+  /** Names of those who were removed here, as long as the relay may not know and still let them in. */
+  get removing() {
+    return (this.#settings.removing ?? []).map(m => m.name)
+  }
+
+  /**
+   * Remove a member, given by principal id. It compares with the relay first,
+   * as what this device does not have of them yet would count as late.
+   */
+  async remove(principal) {
+    let timer
+    // While it is comparing, the status still is that of the time before.
+    const tooLong = new Promise(r => (timer = setTimeout(r, this.#deps.syncFirstMs ?? SYNC_FIRST_MS, true)))
+    const late = await Promise.race([this.syncNow(), tooLong])
+    clearTimeout(timer)
+    if (late) throw coded('NOT_SYNCED', 'nobody was removed: that needs the relay, and it does not answer')
+    if (this.#status?.state !== 'synced') {
+      throw coded('NOT_SYNCED', `nobody was removed: that needs the relay (${this.syncStatus().text})`)
+    }
+    const name = this.#messaging.members().find(m => m.principal === principal)?.name
+    const before = this.#writes
+    try {
+      removeMember(this.db, principal)
+    } finally {
+      // Also if it failed half way: the next sync finishes it.
+      if (this.#writes > before) {
+        this.#removal = this.#writes
+        this.#save({ removing: [...(this.#settings.removing ?? []), { name, principal }] })
+        this.#changed()
+      }
+    }
+    return name
   }
 
   /** `{ text, ok }` for the person. */
@@ -266,6 +309,7 @@ export class Client extends EventTarget {
 
   #adopt(store) {
     this.#store = store
+    this.#denied = false
     this.#stored = this.#changes
     const { db } = store
     this.#messaging = new Messaging(db, { readState: this.#readState(db.principalId()) })
@@ -331,13 +375,23 @@ export class Client extends EventTarget {
   }
 
   #onStatus(status) {
+    // Another error, such as no connection, does not make it a member again.
+    if (status.state === 'error' && status.code === 'MEMBERSHIP_DENIED') this.#denied = this.db.authEnabled()
+    if (status.state === 'synced') this.#denied = false
     // What is sent is what was there at this moment.
     if (status.state === 'syncing') this.#begun = this.#writes
     if (status.state === 'synced') {
       if (!status.refused) this.#sent = this.#begun
       try {
         const { me } = this.#messaging.status()
-        if (me && me.role !== 'member') repairAccess(this.db)
+        // What it writes may complete a removal, so the relay has to get that too.
+        if (me && me.role !== 'member' && repairAccess(this.db)) this.#removal = this.#writes
+        // One who is an admin no more cannot finish a removal.
+        const unfinished = new Set(this.#settings.removing?.map(m => m.principal))
+        const stuck = me?.role === 'member' && this.#messaging.members().some(m => unfinished.has(m.principal))
+        if (this.removing.length && this.#sent >= this.#removal && !status.refused && !stuck) {
+          this.#save({ removing: undefined })
+        }
       } catch (e) {
         this.#failed(e)
       }

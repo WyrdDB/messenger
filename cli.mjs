@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import { parseArgs } from 'node:util'
 
 import { Member } from './member.mjs'
-import { addMember, recoveryKey } from './messaging.mjs'
+import { addMember, recoveryKey, removeMember } from './messaging.mjs'
 
 const USAGE = `usage: node cli.mjs <command> --store <file> --relay <url> [--ca <pem file>]
 
@@ -12,6 +12,8 @@ const USAGE = `usage: node cli.mjs <command> --store <file> --relay <url> [--ca 
   join --workspace <id>                       create a member's store and print its enrollment code
   add <code> --name <name> [--agent] [--admin] [--history]
                                               add a member (founder or admin)
+  remove <name>                               remove a member for good (founder or admin)
+  late                                        messages of removed members that came after their removal
   status                                      who and what is in the workspace
   send <channel> [<text>]                     without text, reads it from standard input
   read <channel> [--limit <n>]
@@ -52,6 +54,19 @@ const COMMANDS = {
       history: options.history,
     })
   },
+  remove(member) {
+    const before = member.db.opCount()
+    try {
+      removeMember(member.db, args[0])
+    } finally {
+      if (member.db.opCount() > before) removed = args[0]
+    }
+  },
+  late(member) {
+    const { me } = member.messaging.status()
+    if (!me || me.role === 'member') throw new Error('only the founder and admins can see these')
+    for (const m of member.messaging.late()) print(m, `  [${m.channel}]`)
+  },
   send(member) {
     member.messaging.send({ channel: args[0], body: args.length > 1 ? args.slice(1).join(' ') : fs.readFileSync(0, 'utf8') })
   },
@@ -59,7 +74,7 @@ const COMMANDS = {
     const list = member.messaging.messages({ channel: args[0], limit: Number(options.limit) })
     for (const m of list) {
       const acks = m.ackedBy.length ? `  [ack: ${m.ackedBy.join(', ')}]` : ''
-      console.log(`${new Date(m.ts).toISOString()}  ${m.from.name}: ${printable(m.body)}${acks}`)
+      print(m, acks)
     }
     member.messaging.markRead(list.map(m => m.id))
   },
@@ -67,13 +82,19 @@ const COMMANDS = {
     console.log(recoveryKey(member.db))
   },
 }
-const WRITES = ['add', 'send']
-const QUIET = ['read', 'recovery-key']
+const WRITES = ['add', 'remove', 'send']
+const QUIET = ['read', 'late', 'recovery-key']
+let removed = null
 
 function open() {
   if (command === 'create') return Member.create(options, { name: options.name, channels: options.channel })
   if (command === 'recover') return Member.recover(options, fs.readFileSync(0, 'utf8').trim())
   return Member.open(options)
+}
+
+function print(m, more) {
+  const name = m.from.removed ? `${m.from.name} (removed)` : m.from.name
+  console.log(`${new Date(m.ts).toISOString()}  ${name}: ${printable(m.body)}${more}`)
 }
 
 // Someone else wrote it: no control codes for the terminal, and no line that
@@ -102,8 +123,14 @@ let member
 try {
   member = open()
   let synced = sync(member)
+  if (WRITES.includes(command) && member.refused && member.db.authEnabled()) throw new Error('nothing was written')
+  // What this store does not have of them yet would count as late.
+  if (command === 'remove' && !synced) throw new Error('nobody was removed: that needs the relay')
   COMMANDS[command](member)
   if (WRITES.includes(command)) synced = sync(member)
+  if (removed && !synced) {
+    console.error(`the relay does not know yet that ${removed} was removed, and lets them in until it does: run sync`)
+  }
   if (!QUIET.includes(command)) {
     const { problems, ...status } = member.status()
     const ready = status.state === 'ready'
@@ -116,6 +143,7 @@ try {
   if (!synced) process.exitCode = 1
 } catch (e) {
   console.error(e.message)
+  if (removed) console.error(`the removal of ${removed} has begun and may be incomplete: run sync to finish it`)
   process.exitCode = 1
 } finally {
   member?.close()

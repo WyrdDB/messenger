@@ -72,7 +72,8 @@ function createServer() {
     description: `Who you are in the workspace, its members, and its channels with unread counts.
 
 state is "ready" when you can read and write. If there is an enrollmentCode, give it to the person who runs the \
-workspace and check again after they have added you. locked counts records this device cannot open, such as \
+workspace and check again after they have added you. "refused-by-relay" or "removed" means that you are no longer a \
+member. locked counts records this device cannot open, such as \
 those from before you were added.`,
     inputSchema: z.strictObject({}),
     outputSchema: z.object({

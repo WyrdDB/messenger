@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 
 import { Member } from '../../member.mjs'
-import { addMember } from '../../messaging.mjs'
+import { addMember, removeMember } from '../../messaging.mjs'
 import { setup } from '../../test/helpers.mjs'
 import { Agent } from '../agent.mjs'
 
@@ -78,4 +78,20 @@ test('several writes at once are each confirmed', async t => {
   assert.deepEqual(sent.map(s => [s.sent, s.relay.reached, s.relay.unsent]), Array(5).fill([true, true, false]))
   founder.sync()
   assert.equal(founder.messaging.messages({ channel: 'general' }).length, 5)
+})
+
+test('an agent that is removed while it waits is told, and stays told', async t => {
+  const { founder, agent } = await start(t)
+  await agent.send({ channel: 'general', body: 'before' }, never)
+  founder.sync()
+  const waiting = assert.rejects(agent.inbox({ waitMs: 60_000, limit: 5 }, never), /probably removed from the workspace/)
+  await new Promise(r => setTimeout(r, 100))
+  removeMember(founder.db, 'bot')
+  founder.sync()
+  await waiting
+  const status = await agent.status(never)
+  assert.deepEqual([status.state, 'late' in status], ['refused-by-relay', false])
+  assert.match(status.relay.error, /may have been removed/)
+  await assert.rejects(agent.send({ channel: 'general', body: 'x' }, never), /probably removed from the workspace/)
+  assert.deepEqual(founder.messaging.messages({ channel: 'general' }).map(m => m.body), ['before'])
 })

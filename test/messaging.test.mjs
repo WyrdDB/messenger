@@ -30,7 +30,7 @@ for (const [founder, member] of [['node', 'node'], ['node', 'wasm'], ['wasm', 'n
     createWorkspace(a.db, { name: 'Ann', channels: ['general', '#Deploys'] })
     const ann = new Messaging(a.db)
     const bob = new Messaging(b.db)
-    assert.deepEqual(ann.status(), { state: READY, me: { name: 'ann', kind: 'human', role: 'founder' }, locked: 0, problems: [] })
+    assert.deepEqual(ann.status(), { state: READY, me: { name: 'ann', kind: 'human', role: 'founder' }, locked: 0, late: 0, problems: [] })
     assert.equal(bob.status().state, NOT_JOINED)
     assert.throws(() => bob.send({ channel: 'general', body: 'x' }), code('NOT_READY'))
 

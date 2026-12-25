@@ -1,7 +1,7 @@
 // An agent's place in a workspace: its store, kept in sync with the relay in
 // the background, and what the tools of server.mjs do with it.
 import { repairAccess } from '../messaging.mjs'
-import { Member } from '../member.mjs'
+import { Member, REFUSED } from '../member.mjs'
 
 /** How long a call waits for a connection that has just been started. */
 const CONNECT_MS = 3000
@@ -68,7 +68,7 @@ export class Agent {
 
   async status(signal) {
     await this.#connected(signal)
-    const { problems, ...status } = this.#member.status()
+    const { problems, late: _, ...status } = this.#member.status()
     const ready = status.state === 'ready'
     const { messaging } = this.#member
     const allMembers = ready ? messaging.members().map(({ name, kind, role }) => ({ name, kind, role })) : []
@@ -151,6 +151,10 @@ export class Agent {
   #requireReady() {
     const { state } = this.#member.status()
     if (state === 'ready') return
+    if (state === REFUSED) {
+      throw new Error('the relay does not let this member in any more; it was probably removed from the workspace. ' +
+        'Ask the person who runs the workspace.')
+    }
     throw new Error(
       `this store is not a member that can read and write (${state}). If wyrd_status has an enrollmentCode, give ` +
       `it to the person who runs the workspace.${this.#error ? ` Last sync: ${this.#error}.` : ''}`)
@@ -238,8 +242,10 @@ export class Agent {
     if (event.kind === 'relay-status' && event.state !== 'connecting') {
       this.#state = event.state
       this.#error = null
+      const refused = event.code === 'MEMBERSHIP_DENIED'
+      if (refused || event.state === 'synced') this.#member.refused = refused
       if (event.state === 'error') {
-        this.#error = event.code === 'MEMBERSHIP_DENIED' ? this.#member.denied() : event.error
+        this.#error = refused ? this.#member.denied() : event.error
       }
     }
     // Each session offers everything again, and tells of it before `synced`.

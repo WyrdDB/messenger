@@ -3,7 +3,7 @@
 import init, { WyrdDb } from '/wyrddb-wasm/wyrddb_wasm.js'
 import { checkRelayUrl, relayAutoSync } from '/wyrddb-wasm/relay.mjs'
 import { STORE_LOCKED, openDurable, storeLockName } from '/wyrddb-wasm/storage.mjs'
-import { AWAITING_MEMBERSHIP, addMember, recoveryKey, setAdmin } from '../messaging.mjs'
+import { AWAITING_MEMBERSHIP, REMOVED, addMember, recoveryKey, setAdmin } from '../messaging.mjs'
 import { Client, FRESH, JOINING, OPENING, READY, RESTORING, STORE_NAME } from './client.mjs'
 
 const PAGE_SIZE = 100
@@ -18,6 +18,8 @@ let replyTo = null
 let drawing = false
 let unseen = new Set() // unread messages of the open channel
 let goTo = 'unread' // where the next draw goes: the first 'unread' message, the 'end', or null to stay
+let removing = null // the member whose removal the person is asked to confirm
+let removed = null // the name of the one who was removed last
 let lastView = null // what `markSeen` saw last: the messages from `first` to `last`
 
 function element(tag, props = {}, ...children) {
@@ -90,6 +92,8 @@ function drawNow() {
   else if (state === READY) drawWorkspace()
   else if (state === AWAITING_MEMBERSHIP) {
     notice('This device is not a member of the workspace any more. What you wrote is still stored here. Ask the founder.')
+  } else if (state === REMOVED) {
+    notice('This device was removed from the workspace. What you wrote is still stored here.')
   } else if (state !== FRESH && state !== RESTORING) notice('The store in this browser is not a messaging workspace.')
 }
 
@@ -100,6 +104,8 @@ function drawWorkspace() {
   if (!channels.some(c => c.name === channel)) {
     channel = (channels.find(c => c.name === 'general') ?? channels[0])?.name ?? null
   }
+  $('denied').hidden = !client.denied
+  $('new-channel').hidden = client.denied
   $('me').textContent = locked ? `${me.name} (${locked} records cannot be opened on this device)` : me.name
   drawMessages(me)
 
@@ -150,7 +156,7 @@ function drawMessages(me) {
   $('earlier').hidden = list.length <= shown
   const messages = list.slice(-shown)
   $('channel-name').textContent = channel ?? 'No channels'
-  $('composer').hidden = !channel
+  $('composer').hidden = !channel || client.denied
   $('empty').hidden = !channel || messages.length > 0
 
   const last = $('messages').lastElementChild?.dataset.id
@@ -216,6 +222,7 @@ function messageItem(m, parent, me) {
   item.dataset.id = m.id
   const header = element('header', {}, element('b', { textContent: m.from.name }))
   if (m.from.kind === 'agent') header.append(element('span', { textContent: 'agent' }))
+  if (m.from.removed) header.append(element('span', { textContent: 'removed' }))
   const at = new Date(m.ts)
   header.append(element('time', { textContent: time.format(at), dateTime: at.toISOString() }))
   item.append(header)
@@ -232,8 +239,8 @@ function messageItem(m, parent, me) {
     button.addEventListener('click', run)
     actions.append(button)
   }
-  action('Reply', () => startReply(m))
-  if (!m.mine && !m.ackedBy.includes(me.name)) {
+  if (!client.denied) action('Reply', () => startReply(m))
+  if (!client.denied && !m.mine && !m.ackedBy.includes(me.name)) {
     action('Acknowledge', () => attempt(() => client.messaging.ack(m.id)))
   }
   if (m.ackedBy.length) {
@@ -246,11 +253,13 @@ function messageItem(m, parent, me) {
 function drawMembers() {
   const { me } = client.messaging.status()
   const founder = me.role === 'founder'
-  update($('member-list'), client.messaging.members().map(m => {
+  const admin = me.role !== 'member' && !client.denied
+  const members = client.messaging.members()
+  update($('member-list'), members.map(m => {
     const what = [m.kind, m.role === 'member' ? null : m.role].filter(Boolean).join(', ')
     const item = element('li', {}, element('span', { textContent: `${m.name} (${what})` }))
     item.dataset.id = m.principal
-    if (founder && m.role !== 'founder') {
+    if (founder && admin && m.role !== 'founder') {
       const make = m.role !== 'admin'
       const button = element('button', {
         type: 'button', className: 'quiet', textContent: make ? 'Make admin' : 'Remove as admin',
@@ -259,9 +268,41 @@ function drawMembers() {
       button.addEventListener('click', () => attempt(() => setAdmin(client.db, m.name, make)))
       item.append(button)
     }
+    if (admin && client.messaging.canRemove(m.principal)) {
+      const button = element('button', { type: 'button', className: 'quiet', textContent: 'Remove' })
+      button.setAttribute('aria-label', `Remove ${m.name}`)
+      button.dataset.key = `remove ${m.principal}`
+      button.addEventListener('click', () => {
+        removing = m.principal
+        drawMembers()
+        $('remove-member').querySelector('[type=button]').focus()
+      })
+      item.append(button)
+    }
     return item
   }))
-  $('add-member').hidden = me.role === 'member'
+  const leaving = admin && members.find(m => m.principal === removing && client.messaging.canRemove(m.principal))
+  if (!leaving) removing = null
+  $('remove-member').hidden = !leaving
+  $('remove-member').querySelector('h3').textContent = leaving ? `Remove ${leaving.name}?` : ''
+  const waiting = client.removing
+  const result = waiting.length && me.role === 'member'
+    ? `You are no longer an admin, so the removal of ${waiting.join(', ')} may not be finished. Ask an admin to check.`
+    : waiting.length
+    ? `The relay does not know yet that you removed ${waiting.join(', ')}, and still lets them in. Keep this page open until it is up to date.`
+    : removed ? `${removed} was removed.` : ''
+  if ($('removal').textContent !== result) $('removal').textContent = result
+  const late = me.role === 'member' ? [] : client.messaging.late()
+  $('late').hidden = !late.length
+  $('late').querySelector('summary').textContent = `Late messages (${late.length})`
+  update($('late').querySelector('ul'), late.map(m => {
+    const item = element('li', {}, element('span', {
+      className: 'body', textContent: `${m.from.name} in ${m.channel}, ${time.format(new Date(m.ts))}: ${m.body}`,
+    }))
+    item.dataset.id = m.id
+    return item
+  }))
+  $('add-member').hidden = !admin
   $('admin-option').hidden = !founder
   $('recovery').hidden = !founder
   $('workspace-id').textContent = client.workspace()
@@ -314,6 +355,16 @@ function listen() {
       history: f.history.checked,
       admin: f.admin.checked,
     }))
+  onSubmit('remove-member', async () => {
+    const principal = removing
+    removed = await client.remove(principal)
+    if (removing === principal) removing = null
+    drawMembers()
+  })
+  $('remove-member').querySelector('[type=button]').addEventListener('click', () => {
+    removing = null
+    drawMembers()
+  })
   $('relay-form').addEventListener('submit', event => {
     event.preventDefault()
     attempt(() => client.connect(event.target.elements.relay.value))
@@ -342,6 +393,7 @@ function listen() {
   $('close-members').addEventListener('click', () => $('members').close())
   $('members').addEventListener('close', () => {
     hideRecoveryKey()
+    removing = removed = null
     notice('')
     draw()
   })
