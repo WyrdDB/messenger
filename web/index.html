@@ -54,6 +54,12 @@
   <p><button type="button" id="cancel-restore" class="quiet">Back</button></p>
 </main>
 
+<main id="ended" hidden>
+  <h1>No access</h1>
+  <p id="why"></p>
+  <p><button type="button" class="leave">Start over</button></p>
+</main>
+
 <div id="workspace" hidden>
   <nav aria-label="Channels">
     <ul id="channels"></ul>
@@ -64,6 +70,7 @@
     <footer>
       <button type="button" id="show-members" class="quiet">Members</button>
       <p><span id="me"></span><br><span class="sync" role="status"></span></p>
+      <button type="button" id="change-relay" class="quiet" hidden>Change relay</button>
     </footer>
   </nav>
   <main id="conversation">
@@ -111,7 +118,7 @@
   <p><button type="button" data-copy="workspace-id">Copy id</button></p>
   <form id="relay-form">
     <label>Relay address <input name="relay" type="url" required autocomplete="off" spellcheck="false"></label>
-    <button>Change relay</button>
+    <button>Use this relay</button>
   </form>
   <section id="recovery">
     <h3>Recovery key</h3>
@@ -119,7 +126,20 @@
     <output id="recovery-key" class="code" hidden></output>
     <p><button type="button" id="show-recovery">Show recovery key</button> <button type="button" id="copy-recovery" data-copy="recovery-key" hidden>Copy key</button></p>
   </section>
+  <h3>Leave this workspace</h3>
+  <p>To start or join another one in this browser.</p>
+  <p><button type="button" class="leave quiet">Leave workspace</button></p>
   <p><button type="button" id="close-members" class="quiet">Close</button></p>
+</dialog>
+
+<dialog id="leave" aria-labelledby="leave-title">
+  <h2 id="leave-title">Leave this workspace?</h2>
+  <p>This browser deletes its messages and its key. You cannot undo this. The others are not told.</p>
+  <p id="leave-unsent" hidden>The relay may not have everything you wrote here. What it does not have will be lost.</p>
+  <p id="leave-removing" hidden></p>
+  <p id="leave-founder" hidden>You started this workspace. You can only come back with the recovery key, and only to what the relay has. Save the key first: it is under Members.</p>
+  <p id="leave-member" hidden>To come back, you have to be added again as a new member.</p>
+  <form><button>Leave and delete</button> <button type="button" class="quiet" autofocus>Stay</button></form>
 </dialog>
 <script type="module" src="page.mjs"></script>
 </body>

@@ -12,7 +12,7 @@ import { fakeIndexedDB, fakeLocks } from './wyrd-checkout.mjs'
 /** A browser profile: what survives closing the page. */
 function profile(t) {
   const items = new Map()
-  const storage = { getItem: k => items.get(k) ?? null, setItem: (k, v) => void items.set(k, String(v)) }
+  const storage = { getItem: k => items.get(k) ?? null, setItem: (k, v) => void items.set(k, String(v)), removeItem: k => void items.delete(k) }
   const durable = { adapter: 'indexeddb', indexedDB: fakeIndexedDB(), locks: fakeLocks() }
   const deps = { WyrdDb, openDurable, relayAutoSync, checkRelayUrl, storage, durable }
   const relay = { intervalMs: 100, minRetryMs: 50, maxRetryMs: 100, debounceMs: 10 }
@@ -481,4 +481,159 @@ test('who is an admin no more is still told that their removal was not finished'
   client.db.importJson(founder.exportJson())
   session()
   assert.deepEqual(client.removing, [])
+})
+
+test('leave a workspace: nothing of it stays, and the founder comes back with the recovery key', async t => {
+  const s = setup(t)
+  const { url } = await s.relay()
+  const [pa, pb] = [profile(t), profile(t)]
+  const pageHost = '127.0.0.1:8788'
+  let [ann, bob] = [await pa.open({ pageHost }), await pb.open()]
+  for (const relay of ['ws://127.0.0.1:8788', ' ws://127.0.0.1:8788/ ']) {
+    await assert.rejects(ann.found({ name: 'ann', relay }), code('NOT_A_RELAY'))
+  }
+  assert.equal(ann.state(), FRESH)
+  await ann.leave() // there is nothing to leave
+  await ann.found({ name: 'ann', relay: url })
+  await assert.rejects(ann.connect('ws://127.0.0.1:8788'), code('NOT_A_RELAY'))
+  assert.equal(ann.relay, url)
+  const workspace = ann.workspace()
+  await until(() => ann.syncStatus().text === 'up to date')
+  await bob.join({ workspace, relay: url })
+  addMember(ann.db, bob.enrollmentCode(), { name: 'bob' })
+  await until(() => bob.state() === READY)
+  bob.messaging.send({ channel: 'general', body: 'hi' })
+  await until(() => ann.messaging.unread().length === 1)
+  ann.messaging.markRead(ann.messaging.unread().map(m => m.id))
+  await until(() => ann.syncStatus().text === 'up to date')
+
+  const key = recoveryKey(ann.db)
+  const old = [ann.db.principalId(), bob.db.principalId()]
+  await Promise.all([ann, bob].map(c => c.leave()))
+  for (const [client, p] of [[ann, pa], [bob, pb]]) {
+    assert.deepEqual([client.state(), client.workspace(), client.relay], [FRESH, null, url])
+    assert.ok(!old.includes(client.db.principalId()))
+    assert.ok(![...p.items].flat().some(text => old.concat(workspace).some(id => text.includes(id))))
+    assert.equal(client.syncStatus().text, 'not connected')
+  }
+  await ann.close()
+  ann = await pa.open()
+  assert.equal(ann.state(), FRESH)
+  await ann.recover({ key, relay: url })
+  await until(() => ann.state() === READY)
+  assert.deepEqual(bodies(ann.messaging.messages({ channel: 'general' })), ['hi'])
+
+  await bob.found({ name: 'bob', relay: url })
+  assert.equal(bob.state(), READY)
+  assert.notEqual(bob.workspace(), workspace)
+})
+
+test('leaving goes on at the next start if it was interrupted, and stops what is under way', async t => {
+  const wrong = { relay: 'ws://127.0.0.1:1' }
+  for (const [when, fail] of [
+    ['before anything is deleted', open => (journal => ({ ...journal, reset: () => Promise.reject(new Error('died')) }))],
+    ['after that', () => null],
+  ]) {
+    const p = profile(t)
+    let armed = false
+    const client = await p.open({
+      openDurable: async (...args) => {
+        if (armed && !fail()) throw new Error('died')
+        const store = await openDurable(...args)
+        const { journal } = store
+        return Object.assign(store, {
+          journal: new Proxy(journal, {
+            get: (_, key) => key === 'reset' && armed && fail() ? fail()(journal).reset
+              : typeof journal[key] === 'function' ? journal[key].bind(journal) : journal[key],
+          }),
+        })
+      },
+    })
+    await client.found({ name: 'ann', ...wrong })
+    client.messaging.send({ channel: 'general', body: 'x' })
+    await client.saved()
+    client.messaging.markRead([client.messaging.messages({ channel: 'general' })[0].id])
+    const [old, workspace] = [client.db.principalId(), client.workspace()]
+    armed = true
+    const left = client.leave()
+    assert.equal(client.state(), OPENING, when)
+    await assert.rejects(client.connect('ws://127.0.0.1:2').then(() => left), /died/, when)
+    await assert.rejects(left, /died/, when)
+    await client.close().catch(() => {})
+
+    // The start after that always deletes, as it cannot see what is left.
+    p.durable.locks = fakeLocks() // as after a reload
+    let resets = 0
+    const again = await p.open({
+      openDurable: async (...args) => {
+        const store = await openDurable(...args)
+        const { journal } = store
+        const reset = journal.reset.bind(journal)
+        journal.reset = () => (resets++, reset())
+        return store
+      },
+    })
+    assert.deepEqual([again.state(), resets], [FRESH, 1], when)
+    assert.notEqual(again.db.principalId(), old, when)
+    assert.ok(![...p.items].flat().some(text => text.includes(old) || text.includes(workspace)), when)
+  }
+
+  // It cannot even be marked: then nothing is deleted.
+  const p = profile(t)
+  const ann = await p.open()
+  await ann.found({ name: 'ann', ...wrong })
+  const { set } = p.items
+  p.items.set = () => { throw new Error('full') }
+  await assert.rejects(ann.leave(), /full/)
+  assert.equal(ann.state(), READY)
+  p.items.set = set
+
+  let synced
+  const client = await profile(t).open({
+    relayAutoSync: (db, journal, url, { onStatus }) => {
+      onStatus({ state: 'syncing' })
+      onStatus({ state: 'synced', refused: 0 })
+      return { syncNow: () => new Promise(r => (synced = r)), stop: async () => onStatus({ state: 'synced', refused: 0 }) }
+    },
+  })
+  await client.found({ name: 'ann', ...wrong })
+  addMember(client.db, enrollmentCode(new WyrdDb()), { name: 'bob' })
+  const removal = client.remove(client.messaging.members().find(m => m.name === 'bob').principal)
+  const left = client.leave()
+  synced()
+  await assert.rejects(removal, code('NOT_READY'))
+  await left
+  assert.deepEqual([client.state(), client.syncStatus().text, client.removing], [FRESH, 'not connected', []])
+})
+
+test('a tab that waited for the store does not go by settings from before', async t => {
+  const p = profile(t)
+  const first = await p.open()
+  await first.found({ name: 'ann', relay: 'ws://127.0.0.1:1' })
+  const old = first.db.principalId()
+  const second = await p.open({
+    openDurable: async (...args) => {
+      const key = [...p.items.keys()].find(k => k.endsWith(':settings'))
+      if (first.state() === READY) {
+        await first.close()
+        p.items.set(key, JSON.stringify({ ...JSON.parse(p.items.get(key)), leaving: old, workspace: undefined }))
+      }
+      return openDurable(...args)
+    },
+  })
+  assert.equal(second.state(), FRESH)
+  assert.notEqual(second.db.principalId(), old)
+})
+
+test('a start that fails lets go of the store', async t => {
+  const p = profile(t)
+  await (await p.open()).close()
+  p.items.set('wyrd-messaging:settings', '{')
+  await assert.rejects(p.open(), SyntaxError)
+  p.items.set('wyrd-messaging:settings', '{"leaving":"x"}')
+  const { delete: remove } = p.items
+  p.items.delete = () => { throw new Error('blocked') }
+  await assert.rejects(p.open(), /blocked/)
+  p.items.delete = remove
+  assert.equal((await p.open()).state(), FRESH)
 })

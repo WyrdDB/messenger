@@ -7,6 +7,9 @@ import { AWAITING_MEMBERSHIP, REMOVED, addMember, recoveryKey, setAdmin } from '
 import { Client, FRESH, JOINING, OPENING, READY, RESTORING, STORE_NAME } from './client.mjs'
 
 const PAGE_SIZE = 100
+// `wyrd-relay` listens there unless told otherwise. Only for a page from this machine.
+const LOCAL_RELAY = 'ws://127.0.0.1:7700'
+const LOCAL = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)
 
 const $ = id => document.getElementById(id)
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
@@ -20,6 +23,7 @@ let unseen = new Set() // unread messages of the open channel
 let goTo = 'unread' // where the next draw goes: the first 'unread' message, the 'end', or null to stay
 let removing = null // the member whose removal the person is asked to confirm
 let removed = null // the name of the one who was removed last
+let reloading = false // the page is about to load again
 let lastView = null // what `markSeen` saw last: the messages from `first` to `last`
 
 function element(tag, props = {}, ...children) {
@@ -49,8 +53,9 @@ async function attempt(action) {
   }
 }
 
-function onSubmit(id, action) {
-  const form = $(id)
+const onSubmit = (id, action) => onSubmitIn($(id), action)
+
+function onSubmitIn(form, action) {
   form.addEventListener('submit', async event => {
     event.preventDefault()
     const button = form.querySelector('button:not([type=button])')
@@ -77,7 +82,7 @@ function draw() {
 
 function drawNow() {
   const state = client.state()
-  if (state === OPENING) return // it is about to be another
+  if (state === OPENING || reloading) return // it is about to be another
   $('loading').hidden = true
   $('setup').hidden = state !== FRESH
   $('joining').hidden = state !== JOINING
@@ -88,13 +93,19 @@ function drawNow() {
     if (e.textContent !== sync.text) e.textContent = sync.text
     e.classList.toggle('bad', !sync.ok)
   }
+  $('change-relay').hidden = !sync.text.startsWith('cannot ')
+  const ended = ![FRESH, JOINING, RESTORING, READY].includes(state)
+  $('ended').hidden = !ended
+  if (state !== READY) document.title = 'Wyrd messages'
   if (state === JOINING) $('code').textContent = client.enrollmentCode()
   else if (state === READY) drawWorkspace()
-  else if (state === AWAITING_MEMBERSHIP) {
-    notice('This device is not a member of the workspace any more. What you wrote is still stored here. Ask the founder.')
-  } else if (state === REMOVED) {
-    notice('This device was removed from the workspace. What you wrote is still stored here.')
-  } else if (state !== FRESH && state !== RESTORING) notice('The store in this browser is not a messaging workspace.')
+  else if (ended) {
+    $('why').textContent = state === AWAITING_MEMBERSHIP
+      ? 'This device is not a member of the workspace any more. What you wrote is still stored here. Ask the founder.'
+      : state === REMOVED
+      ? 'This device was removed from the workspace. What you wrote is still stored here.'
+      : 'The store in this browser is not a messaging workspace.'
+  }
 }
 
 function drawWorkspace() {
@@ -310,6 +321,41 @@ function drawMembers() {
 
 // --- What the person does ---
 
+function showMembers() {
+  $('relay-form').elements.relay.value = client.relay
+  drawMembers()
+  $('members').showModal()
+}
+
+function askToLeave() {
+  if ($('remove-member').querySelector('button').disabled) return notice('Wait until the member is removed.')
+  const { db } = client
+  const founder = db.authEnabled() && db.founderId() === db.principalId()
+  $('leave-founder').hidden = !founder
+  $('leave-member').hidden = founder
+  $('leave-unsent').hidden = client.syncStatus().text === 'up to date'
+  const { removing: pending } = client
+  $('leave-removing').hidden = !pending.length
+  $('leave-removing').textContent = `The relay may not know yet that you removed ${pending.join(', ')}. If so, it goes on letting them in.`
+  $('leave').showModal()
+}
+
+async function leave() {
+  const left = client.leave()
+  $('leave').close()
+  // Otherwise it did not begin, and `left` says why.
+  if (client.state() === OPENING) {
+    reloading = true
+    $('members').close()
+    for (const id of ['workspace', 'ended']) $(id).hidden = true
+    $('loading').textContent = 'Leaving the workspace.'
+    $('loading').hidden = false
+    // Nothing of it stays in the page, and opening it again finishes what failed.
+    return left.catch(() => {}).then(() => location.reload())
+  }
+  await left
+}
+
 function openChannel(name) {
   channel = name
   shown = Math.max(PAGE_SIZE, client.messaging.channels().find(c => c.name === name)?.unread ?? 0)
@@ -369,6 +415,13 @@ function listen() {
     event.preventDefault()
     attempt(() => client.connect(event.target.elements.relay.value))
   })
+  $('change-relay').addEventListener('click', () => {
+    showMembers()
+    $('relay-form').elements.relay.select()
+  })
+  for (const button of document.querySelectorAll('button.leave')) button.addEventListener('click', askToLeave)
+  onSubmitIn($('leave').querySelector('form'), leave)
+  $('leave').querySelector('[type=button]').addEventListener('click', () => $('leave').close())
   $('composer').elements.body.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
     event.preventDefault()
@@ -385,11 +438,7 @@ function listen() {
     shown += PAGE_SIZE
     drawNow()
   })
-  $('show-members').addEventListener('click', () => {
-    $('relay-form').elements.relay.value = client.relay
-    drawMembers()
-    $('members').showModal()
-  })
+  $('show-members').addEventListener('click', showMembers)
   $('close-members').addEventListener('click', () => $('members').close())
   $('members').addEventListener('close', () => {
     hideRecoveryKey()
@@ -412,7 +461,7 @@ function listen() {
   }
   document.addEventListener('visibilitychange', draw)
   addEventListener('beforeunload', event => {
-    if (client.unsaved) event.preventDefault()
+    if (client.unsaved && client.state() !== OPENING) event.preventDefault()
   })
 }
 
@@ -421,6 +470,7 @@ async function start() {
   try {
     client = await Client.open({
       WyrdDb, openDurable, relayAutoSync, checkRelayUrl, storage: localStorage, durable: { adapter: 'auto' },
+      pageHost: LOCAL ? location.host : undefined,
     })
   } catch (e) {
     if (e.code !== STORE_LOCKED) throw e
@@ -430,7 +480,7 @@ async function start() {
     location.reload()
     return
   }
-  $('relay').value = client.relay
+  $('relay').value = client.relay || (LOCAL ? LOCAL_RELAY : '')
   if (client.lock !== 'held') notice('This browser cannot stop a second tab from opening your workspace. Use only one.')
   listen()
   client.addEventListener('change', draw)

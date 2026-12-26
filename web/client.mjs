@@ -18,6 +18,8 @@ const STORE_AGAIN_MS = 3000
 const SYNC_FIRST_MS = 10_000
 const WORKSPACE_ID = /^[0-9a-f]{64}$/
 
+const readKey = principal => `${STORE_NAME}:read:${principal}`
+
 function coded(code, message) {
   return Object.assign(new Error(message), { code })
 }
@@ -27,14 +29,15 @@ function coded(code, message) {
  *
  * `deps`: `WyrdDb`; `openDurable`, `relayAutoSync` and `checkRelayUrl` of wyrddb-wasm/js;
  * `storage`, a `localStorage`; and optionally `durable` and `relay`, more
- * options for those two, `storeAgainMs`, when to retry a failed write, and
- * `syncFirstMs`, how long `remove` waits for the relay.
+ * options for those two, `storeAgainMs`, when to retry a failed write,
+ * `syncFirstMs`, how long `remove` waits for the relay, and `pageHost`, where
+ * this page comes from if that cannot be a relay too.
  */
 export class Client extends EventTarget {
   #deps
   #store
   #messaging
-  #settings
+  #settings = {}
   #sync = null
   #subscription = null
   #status = null
@@ -52,15 +55,24 @@ export class Client extends EventTarget {
   /** Rejects with `code: 'STORE_LOCKED'` while another tab has the store. */
   static async open(deps) {
     const client = new Client(deps)
-    client.#adopt(await client.#open())
-    if (client.#settings.relay && client.state() !== FRESH) client.#start()
-    return client
+    const store = await client.#open()
+    try {
+      // Only now that no other tab can change them.
+      client.#settings = JSON.parse(deps.storage.getItem(`${STORE_NAME}:settings`) ?? '{}')
+      client.#adopt(store)
+      if (client.#settings.leaving) await client.#finishLeaving()
+      if (client.#settings.relay && client.state() !== FRESH) client.#start()
+      return client
+    } catch (e) {
+      // Or it would keep other tabs out.
+      await (client.#store ? client.close() : store.journal.close()).catch(() => {})
+      throw e
+    }
   }
 
   constructor(deps) {
     super()
     this.#deps = deps
-    this.#settings = JSON.parse(deps.storage.getItem(`${STORE_NAME}:settings`) ?? '{}')
   }
 
   get messaging() {
@@ -87,7 +99,7 @@ export class Client extends EventTarget {
 
   /** One of the states above, or the library's, such as `ready`. */
   state() {
-    if (!this.#store) return OPENING
+    if (!this.#store || this.#settings.leaving) return OPENING
     const { state } = this.#messaging.status()
     if (state === READY) return READY
     if (this.#isUnfinished()) return FRESH
@@ -130,6 +142,7 @@ export class Client extends EventTarget {
     const tooLong = new Promise(r => (timer = setTimeout(r, this.#deps.syncFirstMs ?? SYNC_FIRST_MS, true)))
     const late = await Promise.race([this.syncNow(), tooLong])
     clearTimeout(timer)
+    if (this.state() !== READY) throw coded('NOT_READY', 'nobody was removed: this device has left the workspace')
     if (late) throw coded('NOT_SYNCED', 'nobody was removed: that needs the relay, and it does not answer')
     if (this.#status?.state !== 'synced') {
       throw coded('NOT_SYNCED', `nobody was removed: that needs the relay (${this.syncStatus().text})`)
@@ -160,7 +173,8 @@ export class Client extends EventTarget {
           ? { text: 'the relay refused this device; it may have been removed', ok: false }
           : { text: 'waiting to be added', ok: false }
       }
-      return { text: `cannot sync: ${s.error}`, ok: false }
+      const unreachable = ['RELAY_TRANSPORT', 'RELAY_CLOSED'].includes(s.code)
+      return { text: unreachable ? `cannot reach the relay at ${this.relay}` : `cannot sync: ${s.error}`, ok: false }
     }
     if (s.state !== 'synced') return { text: 'connecting', ok: false }
     if (s.refused) return { text: `the relay did not take ${s.refused} changes`, ok: false }
@@ -204,6 +218,32 @@ export class Client extends EventTarget {
     })
   }
 
+  /**
+   * Forget the workspace on this device, with its messages and its key. Nobody
+   * else is told. The founder can only come back with the recovery key, and to
+   * what the relay has; anyone else has to be added again.
+   *
+   * Nothing can be written from this call on. If it is interrupted, or rejects
+   * in the state `opening`, the next `open` finishes it.
+   */
+  async leave() {
+    if ([FRESH, OPENING].includes(this.state())) return
+    this.#save({ leaving: this.db.principalId(), workspace: undefined, waiting: undefined, removing: undefined })
+    await this.#inTurn(async () => {
+      await this.#stop()
+      await this.#finishLeaving()
+    })
+  }
+
+  async #finishLeaving() {
+    const { leaving } = this.#settings
+    // Also if the key is gone already: the messages may still be there.
+    await this.#replace({ reset: true })
+    this.#deps.storage.removeItem(readKey(leaving))
+    this.#save({ leaving: undefined })
+    this.#changed()
+  }
+
   /** Replace the founder's lost device. */
   async recover({ key, relay }) {
     this.#requireFresh()
@@ -226,7 +266,7 @@ export class Client extends EventTarget {
     this.#save({ relay: relay.trim() })
     await this.#inTurn(async () => {
       await this.#stop()
-      this.#start()
+      if (![FRESH, OPENING].includes(this.state())) this.#start()
     })
   }
 
@@ -262,12 +302,16 @@ export class Client extends EventTarget {
   }
 
   #checkRelay(relay) {
-    this.#deps.checkRelayUrl(relay.trim())
+    const { host } = this.#deps.checkRelayUrl(relay.trim())
+    if (host === this.#deps.pageHost) {
+      throw coded('NOT_A_RELAY', `${relay.trim()} is the address of this page. The relay has another one, usually with port 7700.`)
+    }
   }
 
   #save(changes) {
-    this.#settings = { ...this.#settings, ...changes }
-    this.#deps.storage.setItem(`${STORE_NAME}:settings`, JSON.stringify(this.#settings))
+    const settings = { ...this.#settings, ...changes }
+    this.#deps.storage.setItem(`${STORE_NAME}:settings`, JSON.stringify(settings))
+    this.#settings = settings
   }
 
   #open(options) {
@@ -275,7 +319,7 @@ export class Client extends EventTarget {
   }
 
   /**
-   * Swap the store, which holds nothing worth keeping, for another; `reset`
+   * Swap the store, which holds nothing that is to be kept, for another; `reset`
    * removes its identity too. If that fails there is a fresh one again.
    */
   async #replace({ reset, ...options }, prepare = () => {}) {
@@ -284,9 +328,12 @@ export class Client extends EventTarget {
     this.#release()
     this.#store = null
     await this.saved().catch(() => {})
-    if (reset) await old.journal.reset()
-    await old.journal.close()
-    old.db.free?.()
+    try {
+      if (reset) await old.journal.reset()
+    } finally {
+      await old.journal.close()
+      old.db.free?.()
+    }
     let store
     try {
       store = await this.#open(options)
@@ -302,8 +349,8 @@ export class Client extends EventTarget {
       throw e
     }
     this.#adopt(store)
-    if (reset && !options.identity && this.db.principalId() === before) {
-      throw coded('NOT_REMOVED', 'the browser did not remove the key; clear the data of this site to remove it')
+    if (reset && !options.identity && (this.db.principalId() === before || this.db.authEnabled())) {
+      throw coded('NOT_REMOVED', 'the browser did not delete the workspace; clear the data of this site to delete it')
     }
   }
 
@@ -350,7 +397,7 @@ export class Client extends EventTarget {
 
   #readState(principal) {
     const { storage } = this.#deps
-    const key = `${STORE_NAME}:read:${principal}`
+    const key = readKey(principal)
     return {
       load: () => JSON.parse(storage.getItem(key) ?? '[]'),
       save: ids => storage.setItem(key, JSON.stringify(ids)),
@@ -372,9 +419,11 @@ export class Client extends EventTarget {
     this.#sync = null
     this.#status = null
     await sync?.stop()
+    this.#status = null // it may have reported something until it stopped
   }
 
   #onStatus(status) {
+    if (this.#settings.leaving) return
     // Another error, such as no connection, does not make it a member again.
     if (status.state === 'error' && status.code === 'MEMBERSHIP_DENIED') this.#denied = this.db.authEnabled()
     if (status.state === 'synced') this.#denied = false

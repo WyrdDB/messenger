@@ -140,7 +140,7 @@ test('messaging page: what arrives does not move the reader, and is not read uns
     const useRelay = async (page, url) => {
       await page.getByRole('button', { name: 'Members' }).click()
       await page.locator('#relay-form').getByLabel('Relay address').fill(url)
-      await page.getByRole('button', { name: 'Change relay' }).click()
+      await page.getByRole('button', { name: 'Use this relay' }).click()
       await page.getByRole('button', { name: 'Close' }).click()
     }
     await ann.getByLabel('Your name').fill('ann')
@@ -274,6 +274,70 @@ test('messaging page: remove a member', async ({ browser, relay }) => {
     expect(errors).toEqual([])
   } finally {
     for (const context of contexts) await context.close()
+    await site.close()
+  }
+})
+
+test('messaging page: a wrong relay address, then another workspace', async ({ page, relay }) => {
+  const site = await serve(0)
+  try {
+    const errors = []
+    page.on('pageerror', e => errors.push(String(e)))
+    await page.goto(site.url)
+    const address = page.getByLabel('Relay address').first()
+    await expect(address).toHaveValue('ws://127.0.0.1:7700')
+    await address.fill(site.url.replace('http', 'ws'))
+    await page.getByLabel('Your name').fill('ann')
+    await page.getByRole('button', { name: 'Start workspace' }).click()
+    await expect(page.getByRole('alert')).toContainText('is the address of this page')
+
+    // Nothing is there. The way to change it is next to the error.
+    await address.fill('ws://127.0.0.1:1')
+    await page.getByRole('button', { name: 'Start workspace' }).click()
+    const status = page.locator('nav .sync')
+    await expect(status).toHaveText('cannot reach the relay at ws://127.0.0.1:1')
+    await expect(page.getByRole('alert')).toBeHidden()
+    await page.getByLabel('Message', { exact: true }).fill('first')
+    await page.keyboard.press('Enter')
+    await page.getByRole('button', { name: 'Change relay' }).click()
+    const field = page.locator('#relay-form').getByLabel('Relay address')
+    await expect(field).toBeFocused()
+    await field.fill(relay.url)
+    await page.keyboard.press('Enter')
+    await expect(status).toHaveText('up to date')
+    const workspace = await page.locator('#workspace-id').textContent()
+
+    // It asks first.
+    await page.getByRole('button', { name: 'Leave workspace' }).click()
+    const ask = page.getByRole('dialog', { name: 'Leave this workspace?' })
+    await expect(ask.getByText('only come back with the recovery key')).toBeVisible()
+    await expect(ask.getByText('will be lost')).toBeHidden()
+    await expect(ask.getByText('added again as a new member')).toBeHidden()
+    await ask.getByRole('button', { name: 'Stay' }).click()
+    await expect(page.locator('#workspace-id')).toHaveText(workspace)
+    // If it cannot begin, everything stays and it says why.
+    await page.evaluate(() => (Storage.prototype.setItem = () => { throw new Error('no room') }))
+    await page.getByRole('button', { name: 'Leave workspace' }).click()
+    await ask.getByRole('button', { name: 'Leave and delete' }).click()
+    await expect(page.getByRole('alert')).toHaveText('no room')
+    await expect(page.locator('#messages li')).toHaveCount(1)
+    await page.reload()
+    await expect(page.locator('#messages li')).toHaveCount(1)
+    await page.getByRole('button', { name: 'Members' }).click()
+    await page.getByRole('button', { name: 'Leave workspace' }).click()
+    await ask.getByRole('button', { name: 'Leave and delete' }).click()
+
+    await expect(address).toHaveValue(relay.url)
+    await page.getByLabel('Your name').fill('ann')
+    await page.getByRole('button', { name: 'Start workspace' }).click()
+    await expect(page.getByText('No messages in this channel yet')).toBeVisible()
+    await page.reload()
+    await expect(status).toHaveText('up to date')
+    await expect(page.locator('#messages li')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Members' }).click()
+    await expect(page.locator('#workspace-id')).not.toHaveText(workspace)
+    expect(errors).toEqual([])
+  } finally {
     await site.close()
   }
 })

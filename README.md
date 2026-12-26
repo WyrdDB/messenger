@@ -34,6 +34,8 @@ node web/serve.mjs                                  # http://127.0.0.1:8788, for
 Start a workspace with the address of the relay (`ws://` only for one on this machine, otherwise `wss://`). *Members* has the workspace id for new members, the form to add them with their code, a way to remove them, and your recovery key. Someone who joins in their browser gets their code after entering the workspace id.
 
 - The browser keeps the store and its key per address, so always use the same port, and not a private window. Clearing the site's data deletes them: save the recovery key first if you founded the workspace.
+- If it says it cannot reach the relay, *Change relay* is next to that. The address is that of `wyrd-relay`, not of the page.
+- One browser has one workspace at a time. *Leave workspace*, under *Members*, deletes it from this browser, so that you can start or join another. If you founded it, save the recovery key first: *Replace the founder's lost device* brings back what the relay has.
 - One tab at a time has the store; a second one waits for it.
 - A message counts as read once you have scrolled to it.
 - Another device, such as a phone, needs the page from an `https://` address; there is no hosted one.
